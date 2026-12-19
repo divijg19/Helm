@@ -13,6 +13,65 @@ import (
 	"time"
 )
 
+// TestCheckOutdatedStreamEmitsEveryCompletionSerially pins the streaming
+// contract: one event per managed tool, Done advancing 1..N, Total fixed, and
+// the final result order still matching discovery order. The callback appends
+// without its own lock on purpose; -race proves the tool layer serializes it.
+func TestCheckOutdatedStreamEmitsEveryCompletionSerially(t *testing.T) {
+	tools := []Tool{
+		fixtureTool("a", "example.com/a", "v1.0.0"),
+		fixtureTool("b", "example.com/b", "v1.0.0"),
+		fixtureTool("c", "example.com/c", "v1.0.0"),
+		fixtureTool("local", "example.com/local", "(devel)"),
+	}
+	runner := mockRunner{output: `{"Path":"example.com/x","Version":"v1.1.0"}`}
+
+	var events []OutdatedEvent
+	results := CheckOutdatedStream(context.Background(), tools, runner, func(ev OutdatedEvent) {
+		events = append(events, ev)
+	})
+
+	if len(events) != 3 {
+		t.Fatalf("events = %d, want 3 managed tools", len(events))
+	}
+	for i, ev := range events {
+		if ev.Done != i+1 || ev.Total != 3 {
+			t.Errorf("event %d = {Done:%d Total:%d}, want {%d 3}", i, ev.Done, ev.Total, i+1)
+		}
+	}
+	if len(results) != 3 {
+		t.Fatalf("results = %d, want 3", len(results))
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if results[i].Tool.Name() != want {
+			t.Errorf("results[%d] = %s, want %s (discovery order)", i, results[i].Tool.Name(), want)
+		}
+	}
+}
+
+func TestCheckOutdatedStreamPreCancelledStillReportsEachTool(t *testing.T) {
+	tools := []Tool{
+		fixtureTool("a", "example.com/a", "v1.0.0"),
+		fixtureTool("b", "example.com/b", "v1.0.0"),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var events []OutdatedEvent
+	results := CheckOutdatedStream(ctx, tools, mockRunner{}, func(ev OutdatedEvent) {
+		events = append(events, ev)
+	})
+
+	if len(events) != len(tools) || len(results) != len(tools) {
+		t.Fatalf("events/results = %d/%d, want %d", len(events), len(results), len(tools))
+	}
+	for i, res := range results {
+		if !errors.Is(res.Error, context.Canceled) {
+			t.Errorf("results[%d].Error = %v, want context.Canceled", i, res.Error)
+		}
+	}
+}
+
 func TestCheckOutdated_UpToDate(t *testing.T) {
 	runner := mockRunner{output: `{"Path":"example.com/foo","Version":"v1.0.0"}`}
 	tools := []Tool{

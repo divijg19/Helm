@@ -3,17 +3,18 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"testing"
 
-	"github.com/divijg19/Helm/v2/internal/app"
-	"github.com/divijg19/Helm/v2/internal/tool"
+	"github.com/divijg19/Helm/internal/app"
+	"github.com/divijg19/Helm/internal/tool"
 )
 
 // TestRunPropagatesEnvResolutionErrorToExitEnv proves the environment-failure
 // propagation chain through the REAL cli.Run path:
 //
-//	GetGobin() failure
+//	GetGoEnv() failure
 //	    ↓
 //	ErrGobinResolution
 //	    ↓
@@ -53,8 +54,8 @@ func TestRunPropagatesEnvResolutionErrorToExitEnv(t *testing.T) {
 // It does not call fail() directly; it drives the actual Run entry point with a
 // resolver that makes NewApp fail exactly as a generic failure would, then
 // asserts the resulting exit code. Combined with the app-package test
-// (GetGobin error -> NewApp error), the full chain
-// GetGobin -> NewApp -> cli.Run -> ExitFailure (1) is established with real code.
+// (GetGoEnv error -> NewApp error), the full chain
+// GetGoEnv -> NewApp -> cli.Run -> ExitFailure (1) is established with real code.
 //
 // The operation is --list rather than --help because Run answers --help and
 // --version before it constructs the App (so a broken toolchain cannot stop
@@ -165,6 +166,72 @@ func TestParseFlags_PlanFlagsMayCombineWithOperations(t *testing.T) {
 	}
 	if !slices.Equal(opts.positional, []string{"--list"}) {
 		t.Errorf("positional = %v, want [--list]", opts.positional)
+	}
+}
+
+// TestEffectiveVersion pins the version precedence: an injected release
+// version wins, then the version recorded in build info, then the local
+// "devel" fallback.
+func TestEffectiveVersion(t *testing.T) {
+	prevVersion, prevRead := version, readBuildInfo
+	t.Cleanup(func() { version, readBuildInfo = prevVersion, prevRead })
+
+	tests := []struct {
+		name        string
+		injected    string
+		buildVer    string
+		buildInfoOK bool
+		want        string
+	}{
+		{"injected wins", "v0.3.0", "v1.9.9", true, "v0.3.0"},
+		{"build info fallback", "devel", "v0.3.0", true, "v0.3.0"},
+		{"devel build", "devel", "(devel)", true, "devel"},
+		{"empty build info", "devel", "", true, "devel"},
+		{"build info unavailable", "devel", "v0.3.0", false, "devel"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			version = tt.injected
+			readBuildInfo = func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Version: tt.buildVer}}, tt.buildInfoOK
+			}
+			if got := effectiveVersion(); got != tt.want {
+				t.Errorf("effectiveVersion() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseFlagsDoubleDashIsLiteral(t *testing.T) {
+	opts, code := parseFlags([]string{"--json", "--", "--help", "world"})
+	if code != 0 {
+		t.Fatalf("parseFlags code = %d, want 0", code)
+	}
+	if !opts.jsonOutput {
+		t.Error("expected --json before -- to apply")
+	}
+	if len(opts.positional) != 0 {
+		t.Errorf("positional = %v, want none before --", opts.positional)
+	}
+	if !slices.Equal(opts.literal, []string{"--help", "world"}) {
+		t.Errorf("literal = %v, want [--help world]", opts.literal)
+	}
+}
+
+func TestHelpVersionAnywhere(t *testing.T) {
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--help"}, "--help"},
+		{[]string{"world", "--help"}, "--help"},
+		{[]string{"--json", "world", "-v"}, "-v"},
+		{[]string{"--list"}, ""},
+	}
+	for _, tt := range tests {
+		if got := helpVersion(tt.args); got != tt.want {
+			t.Errorf("helpVersion(%v) = %q, want %q", tt.args, got, tt.want)
+		}
 	}
 }
 

@@ -29,7 +29,17 @@ func discoverWithPolicy(gobin string, executable func(name string, mode os.FileM
 		toolPath := filepath.Join(gobin, entry.Name())
 
 		info, err := entry.Info()
-		if err != nil || !executable(entry.Name(), info.Mode()) {
+		if err != nil {
+			// Preserve the entry so Load can report it as invalid instead of
+			// silently shrinking the executable total.
+			candidates = append(candidates, candidate{
+				name: entry.Name(),
+				path: toolPath,
+				err:  err,
+			})
+			continue
+		}
+		if !executable(entry.Name(), info.Mode()) {
 			continue
 		}
 

@@ -1,37 +1,32 @@
-Helm v1.9.0-test - Inspect, inventory, and update Go-managed tools
+Helm v1.9.0-test
+Inspect, inventory, and update Go tools installed with go install.
 
-Usage:
-    helm [tool...]
-    helm --list [--json|--ci|--quiet]
-    helm --check/--dry-run [--verbose|-V] [--json|--ci|--quiet]
-    helm --outdated [--json|--ci|--quiet]
-    helm --info <tool>
-    helm --json
-    helm --quiet | -q
-    helm --ci
-    helm --help | -h
-    helm --version | -v
+USAGE
+  helm [tool...]           update all or the named tools
+  helm --list              inventory with status and packages
+  helm --check|--dry-run   plan without executing
+  helm --outdated          check upstream releases
+  helm --info <tool...>    metadata for one or more tools
 
-Operations:
-    --list             List all Go-managed tools with versions, health status, and packages
-    --check/--dry-run  Summarize pending updates without executing them (aliases)
-    --outdated         Check upstream releases for installed tools
-    --info             Show detailed metadata for a specific tool
+MODIFIERS
+  --json                   machine-readable JSON
+  --ci                     deterministic ASCII output
+  --quiet, -q              suppress context and progress
+  --verbose, -V            add package detail to a plan
 
-Output modifiers:
-    --json       Emit machine-readable JSON for any operation
-    --quiet, -q  Suppress the discovery header and chatter; emit only the requested data and summary
-    --ci         Deterministic, ASCII-only, line-oriented terminal output
-    --verbose, -V  Detailed planning view (packages and install commands)
+OTHER
+  --help, -h               show this help
+  --version, -v            show version
 
-Utility:
-    --help       Display this help message
-    --version    Display version information
+NOTES
+  A bare modifier runs the default update in that mode.
+  -- ends flag parsing; later arguments are tool names.
+  --json wins over --ci, which wins over --quiet.
+  Flags with no effect print a Warning to stderr.
+  --list and --outdated take no tool names; --info takes one or more.
 
-Without arguments, updates all discovered Go tools.
-With one or more tool names, updates only those specified tools.
-Unknown tool names are rejected; --list and --outdated take no tool names
-and --info takes exactly one.
-When several output modes are given, --json wins over --ci, which wins
-over --quiet. Flags with no effect print a Warning to stderr.
-Exit codes: 0 success, 1 operation failure, 2 usage error, 3 environment error.
+EXIT CODES
+  0  success
+  1  operation failure
+  2  usage error
+  3  environment error

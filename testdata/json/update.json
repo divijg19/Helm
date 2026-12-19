@@ -1,18 +1,45 @@
 {
   "operation": "update",
   "success": true,
+  "context": {
+    "gobin": "<TMP>/gobin",
+    "go_version": "goVERSION"
+  },
   "updated": [
-    "world"
+    {
+      "name": "world",
+      "package_path": "example.com/world",
+      "module_path": "example.com/world",
+      "previous": "v1.2.0",
+      "resolved": "v1.3.0",
+      "output": true
+    }
   ],
   "up_to_date": [
-    "hello"
-  ],
-  "notes": [
-    "world"
+    {
+      "name": "hello",
+      "version": "v1.0.0"
+    }
   ],
   "skipped": [
-    "localdev",
-    "<TMP>/gobin/notgo"
+    {
+      "name": "localdev",
+      "path": "<TMP>/gobin/localdev",
+      "reason": "LOCAL"
+    },
+    {
+      "name": "notgo",
+      "path": "<TMP>/gobin/notgo",
+      "reason": "INVALID",
+      "error": "missing or unreadable build info: unrecognized file format"
+    }
   ],
-  "failed": []
+  "failed": [],
+  "duration_ms": 0,
+  "summary": {
+    "updated": 1,
+    "up_to_date": 1,
+    "skipped": 2,
+    "failed": 0
+  }
 }

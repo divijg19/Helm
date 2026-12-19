@@ -7,29 +7,29 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"strings"
 	"testing"
+	"time"
 
-	"github.com/divijg19/Helm/v2/internal/testutil"
-	"github.com/divijg19/Helm/v2/internal/tool"
+	"github.com/divijg19/Helm/internal/testutil"
+	"github.com/divijg19/Helm/internal/tool"
 )
 
 // TestNewAppPropagatesGobinResolutionError proves the first link of the
 // environment-failure propagation chain with the real NewApp code:
 //
-//	GetGobin() failure
+//	GetGoEnv() failure
 //	    ↓
 //	NewApp() failure
 //
-// The failing resolver simulates the exact error tool.GetGobin returns when
+// The failing resolver simulates the exact error tool.GetGoEnv returns when
 // GOBIN and GOPATH are unset, so this exercises the genuine production path
 // rather than mocking NewApp itself.
 func TestNewAppPropagatesGobinResolutionError(t *testing.T) {
-	prev := gobinResolver
-	gobinResolver = func() (string, error) {
-		return "", fmt.Errorf("GOPATH is not set and GOBIN is empty: %w", tool.ErrGobinResolution)
+	prev := goEnvResolver
+	goEnvResolver = func() (tool.GoEnv, error) {
+		return tool.GoEnv{}, fmt.Errorf("GOPATH is not set and GOBIN is empty: %w", tool.ErrGobinResolution)
 	}
-	defer func() { gobinResolver = prev }()
+	defer func() { goEnvResolver = prev }()
 
 	result, err := NewApp(NewRenderer(ModeTerminal, false), tool.DefaultRunner{})
 	if err == nil {
@@ -41,11 +41,9 @@ func TestNewAppPropagatesGobinResolutionError(t *testing.T) {
 }
 
 // TestInventoryReport_ConservesTools pins the inventory conservation
-// invariant: every discovered tool lands in exactly one of Healthy, Local,
-// or Unhealthy, so the summary counts always reconcile with the tool list.
-// Invalid binaries are a separate bucket and must not be folded into
-// Unhealthy, which would break that invariant and double-count the issue
-// total every renderer reports.
+// invariant: every loaded tool lands in exactly one of OK, Local, or Broken,
+// so those counts reconcile with the tool list. Invalid binaries are entries
+// too, but their own bucket, so the issue total counts each exactly once.
 func TestInventoryReport_ConservesTools(t *testing.T) {
 	dir := t.TempDir()
 	writeExec := func(name string) string {
@@ -76,31 +74,35 @@ func TestInventoryReport_ConservesTools(t *testing.T) {
 
 	report := (&App{}).inventoryReport(tool.LoadResult{Tools: tools, Invalid: invalid})
 
-	if report.Summary.Healthy != 1 || report.Summary.Local != 1 || report.Summary.Unhealthy != 1 {
-		t.Errorf("summary = %+v, want {Healthy:1 Local:1 Unhealthy:1}", report.Summary)
+	if report.Summary.OK != 1 || report.Summary.Local != 1 || report.Summary.Broken != 1 {
+		t.Errorf("summary = %+v, want {OK:1 Local:1 Broken:1}", report.Summary)
 	}
 	if report.Summary.Invalid != len(invalid) {
 		t.Errorf("summary.Invalid = %d, want %d", report.Summary.Invalid, len(invalid))
 	}
-	if total := report.Summary.Healthy + report.Summary.Local + report.Summary.Unhealthy; total != len(tools) {
-		t.Errorf("summary total = %d, want %d (one bucket per tool, invalid binaries excluded)", total, len(tools))
+	if total := report.Summary.OK + report.Summary.Local + report.Summary.Broken; total != len(tools) {
+		t.Errorf("summary total = %d, want %d (one bucket per loaded tool, invalid binaries excluded)", total, len(tools))
 	}
-	if len(report.Invalid) != len(invalid) {
-		t.Errorf("report.Invalid = %d entries, want %d", len(report.Invalid), len(invalid))
+	if got, want := len(report.Entries), len(tools)+len(invalid); got != want {
+		t.Errorf("report.Entries = %d entries, want %d (invalid binaries are entries too)", got, want)
 	}
 	if report.Success {
-		t.Error("report.Success = true, want false when unhealthy tools and invalid binaries are present")
+		t.Error("report.Success = true, want false when broken tools and invalid binaries are present")
 	}
-	// The renderers report Unhealthy+Invalid as the issue total, so this is
-	// the number a user sees. Invalid binaries must be counted exactly once.
-	if got, want := report.Summary.Unhealthy+report.Summary.Invalid, 1+len(invalid); got != want {
+	if got, want := report.Summary.Broken+report.Summary.Invalid, 1+len(invalid); got != want {
 		t.Errorf("issue total = %d, want %d", got, want)
 	}
 	got := map[string]string{}
-	for _, item := range report.Tools {
+	for _, item := range report.Entries {
 		got[item.Name] = item.Status
 	}
-	want := map[string]string{"healthy": "Healthy", "local": "Local", "missing": "Unhealthy"}
+	want := map[string]string{
+		"healthy": StatusOK,
+		"local":   StatusLocal,
+		"missing": StatusBroken,
+		"notgo":   StatusInvalid,
+		"nopath":  StatusInvalid,
+	}
 	for name, status := range want {
 		if got[name] != status {
 			t.Errorf("tool %s status = %q, want %q", name, got[name], status)
@@ -108,12 +110,11 @@ func TestInventoryReport_ConservesTools(t *testing.T) {
 	}
 }
 
-// TestUpdateReport_OnlySuccessfulCandidatesInDetail is the regression test for
-// the v1.9.2 updateReport fix: only candidates whose install succeeded may
-// appear in UpdatedDetail (and therefore the Installations tree). A failed
-// install must stay confined to the Failed list, and a candidate without any
-// matching result must not be silently classified as installed.
-func TestUpdateReport_OnlySuccessfulCandidatesInDetail(t *testing.T) {
+// TestUpdateReport_OnlySuccessfulCandidatesUpdated proves that only
+// candidates whose install succeeded appear in Updated. A failed install stays
+// in Failed, and a candidate without any matching result is not classified as
+// installed.
+func TestUpdateReport_OnlySuccessfulCandidatesUpdated(t *testing.T) {
 	okTool := makeTool("good", "example.com/good", "v1.0.0")
 	failTool := makeTool("bad", "example.com/bad", "v1.0.0")
 	ghostTool := makeTool("ghost", "example.com/ghost", "v1.0.0")
@@ -132,26 +133,20 @@ func TestUpdateReport_OnlySuccessfulCandidatesInDetail(t *testing.T) {
 		{Tool: failTool, Success: false, Error: errors.New("simulated install failure")},
 	}
 
-	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil)
+	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil, false)
 
-	if got := strings.Join(report.Updated, ","); got != "good" {
-		t.Errorf("Updated = %q, want [good]", got)
+	if len(report.Updated) != 1 || report.Updated[0].Name != "good" {
+		t.Fatalf("Updated = %+v, want exactly the one successful installation", report.Updated)
 	}
-	if got := strings.Join(report.Failed, ","); got != "bad" {
-		t.Errorf("Failed = %q, want [bad]", got)
+	if len(report.Failed) != 1 || report.Failed[0].Name != "bad" {
+		t.Errorf("Failed = %+v, want exactly the failed installation", report.Failed)
 	}
-	if len(report.UpdatedDetail) != 1 {
-		t.Fatalf("UpdatedDetail = %+v, want exactly the one successful installation", report.UpdatedDetail)
-	}
-	d := report.UpdatedDetail[0]
-	if d.Name != "good" {
-		t.Errorf("UpdatedDetail[0].Name = %q, want good", d.Name)
-	}
+	d := report.Updated[0]
 	if d.Previous != "v1.0.0" || d.Resolved != "v1.2.0" {
-		t.Errorf("UpdatedDetail[0] version transition = %q -> %q, want v1.0.0 -> v1.2.0", d.Previous, d.Resolved)
+		t.Errorf("Updated[0] version transition = %q -> %q, want v1.0.0 -> v1.2.0", d.Previous, d.Resolved)
 	}
 	if d.PackagePath != "example.com/good/cmd/good" || d.ModulePath != "example.com/good" {
-		t.Errorf("UpdatedDetail[0] paths = %q / %q", d.PackagePath, d.ModulePath)
+		t.Errorf("Updated[0] paths = %q / %q", d.PackagePath, d.ModulePath)
 	}
 }
 
@@ -165,13 +160,13 @@ func TestUpdateReport_EmptyResultsLeaveDetailEmpty(t *testing.T) {
 		},
 	}
 
-	report := (&App{}).updateReport(nil, tool.LoadResult{}, set, 0, nil)
+	report := (&App{}).updateReport(nil, tool.LoadResult{}, set, 0, nil, false)
 
-	if len(report.UpdatedDetail) != 0 {
-		t.Errorf("UpdatedDetail = %+v, want empty when no results exist", report.UpdatedDetail)
+	if len(report.Updated) != 0 {
+		t.Errorf("Updated = %+v, want empty when no results exist", report.Updated)
 	}
-	if len(report.Updated) != 0 || len(report.Failed) != 0 {
-		t.Errorf("expected empty Updated/Failed, got %v / %v", report.Updated, report.Failed)
+	if len(report.Failed) != 0 {
+		t.Errorf("Failed = %+v, want empty when no results exist", report.Failed)
 	}
 }
 
@@ -186,10 +181,10 @@ func TestUpdateReport_ResolutionFailuresReported(t *testing.T) {
 		},
 	}
 
-	report := (&App{}).updateReport(nil, tool.LoadResult{}, set, 0, nil)
+	report := (&App{}).updateReport(nil, tool.LoadResult{}, set, 0, nil, false)
 
-	if got := strings.Join(report.Failed, ","); got != "res" {
-		t.Errorf("Failed = %q, want [res]", got)
+	if len(report.Failed) != 1 || report.Failed[0].Name != "res" {
+		t.Errorf("Failed = %+v, want one entry for res", report.Failed)
 	}
 	if len(report.Diagnostics) != 1 || report.Diagnostics[0].Category != "Outdated" {
 		t.Errorf("expected one Outdated diagnostic, got %+v", report.Diagnostics)
@@ -204,9 +199,55 @@ func TestUpdateReport_ResolutionFailuresReported(t *testing.T) {
 // unchanged. Duration semantics (total install-phase wall time, resolution
 // excluded) are defined on UpdateCandidates; this test guards the handoff.
 func TestUpdateReport_PreservesDuration(t *testing.T) {
-	report := (&App{}).updateReport(nil, tool.LoadResult{}, tool.CandidateSet{}, 42, nil)
-	if report.Duration != 42 {
-		t.Errorf("report Duration = %v, want 42 (measured install-phase wall time)", report.Duration)
+	report := (&App{}).updateReport(nil, tool.LoadResult{}, tool.CandidateSet{}, 42*time.Millisecond, nil, false)
+	if got := report.Duration(); got != 42*time.Millisecond {
+		t.Errorf("report Duration = %v, want 42ms (measured install-phase wall time)", got)
+	}
+	if report.DurationMS != 42 {
+		t.Errorf("report DurationMS = %d, want 42", report.DurationMS)
+	}
+}
+
+// TestReportSuccessMatchesErr pins the one success/failure decision: every
+// builder's JSON Success flag must agree with its Err() predicate.
+func TestReportSuccessMatchesErr(t *testing.T) {
+	a := &App{}
+	invClean := a.inventoryReport(tool.LoadResult{})
+	invBroken := a.inventoryReport(tool.LoadResult{
+		Invalid: []tool.InvalidBinary{{Path: "/gobin/x", Error: tool.ErrMissingBuildInfo}},
+	})
+	outClean := a.outdatedReport(nil, tool.LoadResult{})
+	outFailed := a.outdatedReport([]tool.OutdatedResult{{
+		Tool: makeTool("x", "example.com/x", "v1.0.0"), Error: errors.New("boom"),
+	}}, tool.LoadResult{})
+	upClean := a.updateReport(nil, tool.LoadResult{}, tool.CandidateSet{}, 0, nil, false)
+	upFailed := a.updateReport(
+		[]tool.ToolUpdateResult{{Tool: makeTool("x", "example.com/x", "v1.0.0"), Error: errors.New("boom")}},
+		tool.LoadResult{}, tool.CandidateSet{}, 0, nil, false,
+	)
+	infoClean := a.infoReport(tool.LoadResult{Tools: []tool.Tool{makeTool("hello", "example.com/hello", "v1.0.0")}}, []string{"hello"})
+	infoMissing := a.infoReport(tool.LoadResult{}, []string{"nope"})
+
+	checks := []struct {
+		name    string
+		success bool
+		err     error
+	}{
+		{"inventory clean", invClean.Success, invClean.Err()},
+		{"inventory broken", invBroken.Success, invBroken.Err()},
+		{"outdated clean", outClean.Success, outClean.Err()},
+		{"outdated failed", outFailed.Success, outFailed.Err()},
+		{"update clean", upClean.Success, upClean.Err()},
+		{"update failed", upFailed.Success, upFailed.Err()},
+		{"info clean", infoClean.Success, infoClean.Err()},
+		{"info missing", infoMissing.Success, infoMissing.Err()},
+	}
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.success != (tc.err == nil) {
+				t.Errorf("Success = %v, Err() = %v: the two decisions must agree", tc.success, tc.err)
+			}
+		})
 	}
 }
 
@@ -225,18 +266,16 @@ func TestOutdatedReport_ResolutionFailuresAreNotUpToDate(t *testing.T) {
 		{Tool: broken, Current: "v1.0.0", Error: errors.New("simulated resolution failure")},
 	}
 
-	report := (&App{}).outdatedReport(results)
+	report := (&App{}).outdatedReport(results, tool.LoadResult{})
 
 	if report.Summary.Outdated != 1 || report.Summary.UpToDate != 1 || report.Summary.Failed != 1 {
 		t.Errorf("summary = %+v, want {Outdated:1 UpToDate:1 Failed:1}", report.Summary)
 	}
-	// Total is what both human renderers print as "Checked", so it must equal
-	// the number of results and reconcile with the three buckets.
-	if report.Summary.Total != len(report.Results) {
-		t.Errorf("Summary.Total = %d, want len(Results) = %d", report.Summary.Total, len(report.Results))
+	if report.Summary.ManagedChecked != len(report.Results) {
+		t.Errorf("Summary.ManagedChecked = %d, want len(Results) = %d", report.Summary.ManagedChecked, len(report.Results))
 	}
-	if sum := report.Summary.Outdated + report.Summary.UpToDate + report.Summary.Failed; sum != report.Summary.Total {
-		t.Errorf("Outdated+UpToDate+Failed = %d, want Total = %d", sum, report.Summary.Total)
+	if sum := report.Summary.Outdated + report.Summary.UpToDate + report.Summary.Failed; sum != report.Summary.ManagedChecked {
+		t.Errorf("Outdated+UpToDate+Failed = %d, want Checked = %d", sum, report.Summary.ManagedChecked)
 	}
 	if report.Success {
 		t.Error("report must be unsuccessful while any resolution failed")
@@ -245,23 +284,21 @@ func TestOutdatedReport_ResolutionFailuresAreNotUpToDate(t *testing.T) {
 		t.Error("failed result must carry its error message")
 	}
 
-	clean := (&App{}).outdatedReport(results[:2])
+	clean := (&App{}).outdatedReport(results[:2], tool.LoadResult{})
 	if clean.Summary.Failed != 0 || !clean.Success {
 		t.Errorf("clean report = %+v, want Failed:0 and success", clean.Summary)
 	}
-	empty := (&App{}).outdatedReport(nil)
+	empty := (&App{}).outdatedReport(nil, tool.LoadResult{})
 	if empty.Summary != (OutdatedSummary{}) || !empty.Success {
 		t.Errorf("empty report = %+v, want zero summary and success", empty)
 	}
 }
 
-// TestUpdateReport_DuplicateResultsKeepFirstMatch pins the legacy first-match
-// behavior for duplicated tool names: candidate matching must use the first
-// result with a given name, exactly as the pre-v1.9.2 linear scan did.
-// Production cannot produce duplicates (names stay unique 1:1 from discovery
-// through resolution and installation), so this guards the function contract
-// for direct callers rather than a reachable runtime path.
-func TestUpdateReport_DuplicateResultsKeepFirstMatch(t *testing.T) {
+// TestUpdateReport_DuplicateResultsStayIndependent proves each install result
+// is recorded on its own merits even when a tool name repeats. Production
+// cannot produce duplicates (names stay unique from discovery through install),
+// so this guards the builder's contract for direct callers.
+func TestUpdateReport_DuplicateResultsStayIndependent(t *testing.T) {
 	dupTool := makeTool("dup", "example.com/dup", "v1.0.0")
 	set := tool.CandidateSet{
 		Candidates: []tool.UpdateCandidate{
@@ -273,13 +310,16 @@ func TestUpdateReport_DuplicateResultsKeepFirstMatch(t *testing.T) {
 		{Tool: dupTool, Success: false, Error: errors.New("stale duplicate result")},
 	}
 
-	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil)
+	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil, false)
 
-	if len(report.UpdatedDetail) != 1 {
-		t.Fatalf("UpdatedDetail = %+v, want the first (successful) match for a duplicated tool name", report.UpdatedDetail)
+	if len(report.Updated) != 1 {
+		t.Fatalf("Updated = %+v, want the one successful result", report.Updated)
 	}
-	if got := report.UpdatedDetail[0].Previous; got != "v1.0.0" {
-		t.Errorf("UpdatedDetail[0].Previous = %q, want v1.0.0 from the first matching result", got)
+	if got := report.Updated[0].Previous; got != "v1.0.0" {
+		t.Errorf("Updated[0].Previous = %q, want v1.0.0", got)
+	}
+	if len(report.Failed) != 1 || report.Failed[0].Name != "dup" {
+		t.Errorf("Failed = %+v, want the independent failing result", report.Failed)
 	}
 }
 
@@ -295,16 +335,13 @@ func TestUpdateReport_FailedDetailFromRealInstallFailure(t *testing.T) {
 		{Tool: failing, Success: false, Error: errors.New("go: module lookup disabled")},
 	}
 
-	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil)
+	report := (&App{}).updateReport(results, tool.LoadResult{}, set, 0, nil, false)
 
-	if len(report.Failed) != 1 || report.Failed[0] != "world" {
-		t.Fatalf("Failed = %v, want [world]", report.Failed)
+	if len(report.Failed) != 1 {
+		t.Fatalf("Failed = %+v, want exactly 1 entry", report.Failed)
 	}
-	if len(report.FailedDetail) != 1 {
-		t.Fatalf("FailedDetail = %+v, want exactly 1 entry", report.FailedDetail)
-	}
-	if report.FailedDetail[0].Name != "world" || report.FailedDetail[0].Error != "go: module lookup disabled" {
-		t.Errorf("FailedDetail[0] = %+v, want the tool name and install error", report.FailedDetail[0])
+	if report.Failed[0].Name != "world" || report.Failed[0].Error != "go: module lookup disabled" {
+		t.Errorf("Failed[0] = %+v, want the tool name and install error", report.Failed[0])
 	}
 	if report.Success {
 		t.Error("a failed install must make the report unsuccessful")
@@ -313,10 +350,10 @@ func TestUpdateReport_FailedDetailFromRealInstallFailure(t *testing.T) {
 		t.Errorf("Err() = %v, want 1 update failed", err)
 	}
 
-	// A result with no error still appears in Failed without a fabricated cause.
-	bare := (&App{}).updateReport([]tool.ToolUpdateResult{{Tool: failing}}, tool.LoadResult{}, set, 0, nil)
-	if len(bare.Failed) != 1 || len(bare.FailedDetail) != 0 {
-		t.Errorf("a failure without an error must list the name only, got %+v / %+v", bare.Failed, bare.FailedDetail)
+	// A result with no error still appears in Failed with a generic cause.
+	bare := (&App{}).updateReport([]tool.ToolUpdateResult{{Tool: failing}}, tool.LoadResult{}, set, 0, nil, false)
+	if len(bare.Failed) != 1 || bare.Failed[0].Error != "install failed" {
+		t.Errorf("a failure without an error must carry the generic cause, got %+v", bare.Failed)
 	}
 }
 
@@ -337,7 +374,7 @@ func TestAppLoadIsMemoized(t *testing.T) {
 	if len(first.Tools) == 0 {
 		t.Fatal("fixture must yield at least one loadable tool")
 	}
-	if !a.loadResValid {
+	if !a.loadValid {
 		t.Error("a successful load must be memoized")
 	}
 
@@ -358,7 +395,7 @@ func TestAppLoadIsMemoized(t *testing.T) {
 	if _, err := missing.load(); err == nil {
 		t.Error("expected an error for a non-existent GOBIN")
 	}
-	if missing.loadResValid {
+	if missing.loadValid {
 		t.Error("a failed load must not be memoized")
 	}
 }

@@ -31,7 +31,7 @@ func TestUpdateCandidates_Runner(t *testing.T) {
 	tool := moduleTool("dummy", "v1.0.0")
 
 	// Successful run: output is persisted as notes and classified.
-	runner := mockRunner{output: "deprecated warning\n"}
+	runner := mockRunner{output: "go: warning: example.com/dummy is deprecated\n"}
 	results, _, diagnostics := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), runner, nil)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
@@ -41,7 +41,7 @@ func TestUpdateCandidates_Runner(t *testing.T) {
 	if !res.Success {
 		t.Error("expected success, got failure")
 	}
-	if len(res.Notes) != 1 || res.Notes[0] != "deprecated warning" {
+	if len(res.Notes) != 1 || res.Notes[0] != "go: warning: example.com/dummy is deprecated" {
 		t.Errorf("unexpected notes: %v", res.Notes)
 	}
 	if len(diagnostics) != 1 || diagnostics[0].Category != "Deprecation" {
@@ -95,6 +95,13 @@ func TestUpdateCandidates_WarnSubstringNotDiagnostic(t *testing.T) {
 	_, _, warnDiagnostics := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), warnRunner, nil)
 	if len(warnDiagnostics) != 1 || warnDiagnostics[0].Category != "Warning" {
 		t.Errorf("expected one Warning diagnostic, got %v", warnDiagnostics)
+	}
+
+	// Module paths may contain diagnostic words without being diagnostics.
+	pathRunner := mockRunner{output: "example.com/deprecated v1.0.0\nexample.com/warning v1.0.0\n"}
+	_, _, pathDiagnostics := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), pathRunner, nil)
+	if len(pathDiagnostics) != 0 {
+		t.Errorf("module paths must not produce diagnostics, got %v", pathDiagnostics)
 	}
 }
 
@@ -160,52 +167,28 @@ func TestUpdateCandidates_FetchEventsStreamAndPersist(t *testing.T) {
 	}
 }
 
-// TestUpdateCandidates_CompleteNotesLiveOnlyOnSuccess pins the no-repeat
-// contract: lines already streamed live are not repeated in a successful
-// completion block, while failures keep the full notes co-located with
-// the error for triage. Report-level notes stay complete in both cases.
-func TestUpdateCandidates_CompleteNotesLiveOnlyOnSuccess(t *testing.T) {
+// TestUpdateCandidates_ResultNotesStayComplete pins that the result, not the
+// progress event, is the single owner of captured output for both success and
+// failure.
+func TestUpdateCandidates_ResultNotesStayComplete(t *testing.T) {
 	ctx := context.Background()
 	tool := moduleTool("dummy", "v1.0.0")
 	lines := []string{"go: downloading example.com/dummy v1.2.0", "built ok"}
 
-	var progs []Progress
-	collect := func(p Progress) { progs = append(progs, p) }
-	completeNotes := func() []string {
-		for _, p := range progs {
-			if p.Action == "Complete" {
-				return p.Notes
-			}
-		}
-		return nil
-	}
-
-	results, _, _ := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), replayRunner{lines: lines}, collect)
+	results, _, _ := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), replayRunner{lines: lines}, func(Progress) {})
 	if len(results) != 1 || !results[0].Success {
 		t.Fatalf("expected 1 successful result, got %+v", results)
-	}
-	if got := completeNotes(); len(got) != 0 {
-		t.Errorf("successful Complete.Notes = %v, want empty (already streamed live)", got)
 	}
 	if !reflect.DeepEqual(results[0].Notes, lines) {
 		t.Errorf("result notes = %v, want full %v", results[0].Notes, lines)
 	}
 
-	var failProgs []Progress
-	failResults, _, _ := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), replayRunner{lines: lines, err: errors.New("boom")}, func(p Progress) {
-		failProgs = append(failProgs, p)
-	})
+	failResults, _, _ := UpdateCandidates(ctx, resolvedCandidate(tool, "v1.2.0"), replayRunner{lines: lines, err: errors.New("boom")}, func(Progress) {})
 	if len(failResults) != 1 || failResults[0].Success {
 		t.Fatalf("expected 1 failed result, got %+v", failResults)
 	}
-	var failNotes []string
-	for _, p := range failProgs {
-		if p.Action == "Complete" {
-			failNotes = p.Notes
-		}
-	}
-	if !reflect.DeepEqual(failNotes, lines) {
-		t.Errorf("failed Complete.Notes = %v, want full %v", failNotes, lines)
+	if !reflect.DeepEqual(failResults[0].Notes, lines) {
+		t.Errorf("failed result notes = %v, want full %v", failResults[0].Notes, lines)
 	}
 }
 

@@ -2,39 +2,48 @@ package app
 
 import (
 	"context"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
-	"github.com/divijg19/Helm/v2/internal/tool"
+	"github.com/divijg19/Helm/internal/tool"
 )
 
 type App struct {
-	Gobin        string
-	Renderer     Renderer
-	Runner       tool.Runner
-	loadRes      tool.LoadResult
-	loadResValid bool
+	Gobin     string
+	GoVersion string
+	Renderer  Renderer
+	Runner    tool.Runner
+	loadRes   tool.LoadResult
+	loadValid bool
 }
 
-// gobinResolver resolves the GOBIN directory. It is a package-private seam so
-// tests can deterministically exercise GOBIN/GOPATH resolution failure
-// propagation through the real NewApp path without invoking the toolchain.
-// Production behavior is unchanged: it defaults to tool.GetGobin.
-var gobinResolver = tool.GetGobin
+// goEnvResolver resolves the startup context. It is a package-private seam so
+// tests can exercise resolution failure through the real NewApp path without
+// invoking the toolchain.
+var goEnvResolver = tool.GetGoEnv
 
 func NewApp(renderer Renderer, runner tool.Runner) (*App, error) {
-	gobin, err := gobinResolver()
+	env, err := goEnvResolver()
 	if err != nil {
 		return nil, err
 	}
 	return &App{
-		Gobin:    gobin,
-		Renderer: renderer,
-		Runner:   runner,
+		Gobin:     env.Gobin,
+		GoVersion: env.GoVersion,
+		Renderer:  renderer,
+		Runner:    runner,
 	}, nil
 }
 
+// Context returns the discovery context embedded in every report.
+func (a *App) Context() Context {
+	return Context{Gobin: a.Gobin, GoVersion: a.GoVersion}
+}
+
 func (a *App) load() (tool.LoadResult, error) {
-	if a.loadResValid {
+	if a.loadValid {
 		return a.loadRes, nil
 	}
 	res, err := tool.Load(a.Gobin)
@@ -42,7 +51,7 @@ func (a *App) load() (tool.LoadResult, error) {
 		return tool.LoadResult{}, err
 	}
 	a.loadRes = res
-	a.loadResValid = true
+	a.loadValid = true
 	return res, nil
 }
 
@@ -51,80 +60,56 @@ func (a *App) RunInventory() error {
 	if err != nil {
 		return err
 	}
-	report := a.inventoryReport(loadRes)
-	return a.Renderer.Inventory(report)
+	return a.Renderer.Inventory(a.inventoryReport(loadRes))
 }
 
 func (a *App) inventoryReport(loadRes tool.LoadResult) InventoryReport {
-	// Verify returns exactly one result per input tool, in input order, with no
-	// filtering, so results[i] describes tools[i] and no name lookup is
-	// needed. Indexing rather than keying by name also removes any dependence
-	// on tool names being unique.
+	// Verify returns exactly one result per input tool, in input order.
 	verifyResults := tool.Verify(loadRes.Tools)
 
-	items := make([]ToolInventoryItem, 0, len(loadRes.Tools))
-	healthy := 0
-	localCount := 0
-	unhealthy := 0
+	entries := make([]InventoryEntry, 0, len(loadRes.Tools)+len(loadRes.Invalid))
+	var summary InventorySummary
 
 	for i, t := range loadRes.Tools {
-		vr := verifyResults[i]
-		status := statusHealthy
-		errStr := ""
-		if !vr.Healthy {
-			status = statusUnhealthy
-			errStr = vr.Error
-			unhealthy++
-		} else if !t.CanUpdate() {
-			// Local tools are their own category: they are neither
-			// healthy-updatable nor unhealthy, so they must not inflate
-			// either count. Conservation: len(Tools) ==
-			// Healthy + Local + Unhealthy.
-			status = statusLocal
-			localCount++
-		} else {
-			healthy++
+		status, errStr := toolStatus(t, verifyResults[i])
+		switch status {
+		case StatusBroken:
+			summary.Broken++
+		case StatusLocal:
+			summary.Local++
+		default:
+			summary.OK++
 		}
-
-		items = append(items, ToolInventoryItem{
+		entries = append(entries, InventoryEntry{
 			Name:        t.Name(),
+			Path:        t.Path(),
 			Version:     t.Version(),
 			PackagePath: t.PackagePath(),
 			ModulePath:  t.ModulePath(),
+			GoVersion:   t.GoVersion(),
 			Status:      status,
+			Managed:     t.CanUpdate(),
 			Error:       errStr,
 		})
 	}
 
-	// Invalid binaries are counted only in Summary.Invalid. Folding them into
-	// Unhealthy as well would break the conservation invariant above and make
-	// every renderer report the same problem twice, since they already sum
-	// Unhealthy + Invalid for the failure message.
-	return InventoryReport{
-		OperationEnvelope: OperationEnvelope{
-			Operation: OperationList,
-			Success:   unhealthy == 0 && len(loadRes.Invalid) == 0,
-		},
-		Tools:   items,
-		Invalid: a.invalidReports(loadRes.Invalid),
-		Summary: InventorySummary{
-			Healthy:   healthy,
-			Local:     localCount,
-			Invalid:   len(loadRes.Invalid),
-			Unhealthy: unhealthy,
-		},
-	}
-}
-
-func (a *App) invalidReports(invalids []tool.InvalidBinary) []InvalidReport {
-	reps := make([]InvalidReport, 0, len(invalids))
-	for _, inv := range invalids {
-		reps = append(reps, InvalidReport{
-			Path:    inv.Path,
-			Message: inv.Message(),
+	for _, inv := range loadRes.Invalid {
+		entries = append(entries, InventoryEntry{
+			Name:   filepath.Base(inv.Path),
+			Path:   inv.Path,
+			Status: StatusInvalid,
+			Error:  inv.Message(),
 		})
+		summary.Invalid++
 	}
-	return reps
+
+	report := InventoryReport{
+		Envelope: newEnvelope(OperationList, a.Context()),
+		Entries:  entries,
+		Summary:  summary,
+	}
+	report.Success = report.Err() == nil
+	return report
 }
 
 func (a *App) RunOutdated(ctx context.Context) error {
@@ -132,62 +117,142 @@ func (a *App) RunOutdated(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	outdatedRes := tool.CheckOutdated(ctx, loadRes.Tools, a.Runner)
-	report := a.outdatedReport(outdatedRes)
-	return a.Renderer.Outdated(report)
+
+	var onOutdated func(tool.OutdatedEvent)
+	if sink, ok := a.Renderer.(OutdatedSink); ok {
+		sink.StartOutdated(a.outdatedSeeds(loadRes))
+		onOutdated = sink.OnOutdated
+	}
+	results := tool.CheckOutdatedStream(ctx, loadRes.Tools, a.Runner, onOutdated)
+	return a.Renderer.Outdated(a.outdatedReport(results, loadRes))
 }
 
-func (a *App) outdatedReport(outdatedRes []tool.OutdatedResult) OutdatedReport {
-	outReports := make([]OutdatedItemReport, 0, len(outdatedRes))
-	outdatedCount := 0
-	upToDateCount := 0
-	failedCount := 0
-
-	for _, o := range outdatedRes {
-		errStr := ""
-		if o.Error != nil {
-			errStr = o.Error.Error()
+// outdatedSeeds is the initial matrix: one row per GOBIN entry, in name order,
+// with managed rows awaiting results and local/invalid rows already decided.
+func (a *App) outdatedSeeds(loadRes tool.LoadResult) []OutdatedSeed {
+	seeds := make([]OutdatedSeed, 0, len(loadRes.Tools)+len(loadRes.Invalid))
+	for _, t := range loadRes.Tools {
+		status := OutdatedStatusChecking
+		if !t.CanUpdate() {
+			status = SkipReasonLocal
 		}
-		// Resolution failures are their own category: a tool whose update
-		// state could not be determined is neither outdated nor up-to-date.
+		seeds = append(seeds, OutdatedSeed{Name: t.Name(), Current: t.Version(), Status: status})
+	}
+	for _, inv := range loadRes.Invalid {
+		seeds = append(seeds, OutdatedSeed{Name: filepath.Base(inv.Path), Current: "-", Status: SkipReasonInvalid})
+	}
+	slices.SortFunc(seeds, func(a, b OutdatedSeed) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return seeds
+}
+
+func (a *App) outdatedReport(results []tool.OutdatedResult, loadRes tool.LoadResult) OutdatedReport {
+	items := make([]OutdatedItemReport, 0, len(results))
+	var summary OutdatedSummary
+
+	for _, o := range results {
+		item := OutdatedItemReport{
+			Name:    o.Tool.Name(),
+			Current: o.Current,
+			Latest:  o.Latest,
+			Status:  OutdatedStatusCurrent,
+		}
 		switch {
 		case o.Error != nil:
-			failedCount++
+			item.Status = OutdatedStatusFailed
+			item.Error = o.Error.Error()
+			summary.Failed++
 		case o.Outdated:
-			outdatedCount++
+			item.Status = OutdatedStatusOutdated
+			summary.Outdated++
 		default:
-			upToDateCount++
+			summary.UpToDate++
 		}
-		outReports = append(outReports, OutdatedItemReport{
-			Name:     o.Tool.Name(),
-			Current:  o.Current,
-			Latest:   o.Latest,
-			Outdated: o.Outdated,
-			Error:    errStr,
-		})
+		items = append(items, item)
 	}
 
-	return OutdatedReport{
-		OperationEnvelope: OperationEnvelope{
-			Operation: OperationOutdated,
-			Success:   failedCount == 0,
-		},
-		Results: outReports,
-		Summary: OutdatedSummary{
-			Total:    len(outReports),
-			Outdated: outdatedCount,
-			UpToDate: upToDateCount,
-			Failed:   failedCount,
-		},
+	skipped := a.skippedItems(loadRes, nil, true)
+	summary.ManagedChecked = len(items)
+	summary.Skipped = len(skipped)
+
+	report := OutdatedReport{
+		Envelope: newEnvelope(OperationOutdated, a.Context()),
+		Results:  items,
+		Skipped:  skipped,
+		Summary:  summary,
 	}
+	report.Success = report.Err() == nil
+	return report
 }
 
-func (a *App) RunInfo(target string) error {
+func (a *App) RunInfo(targets []string) error {
 	loadRes, err := a.load()
 	if err != nil {
 		return err
 	}
-	return a.Renderer.Info(loadRes, target)
+	return a.Renderer.Info(a.infoReport(loadRes, targets))
+}
+
+func (a *App) infoReport(loadRes tool.LoadResult, targets []string) InfoReport {
+	found := make([]tool.Tool, 0, len(targets))
+	missing := make([]ToolFailure, 0)
+	seen := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		if seen[target] {
+			continue
+		}
+		seen[target] = true
+		t, err := LookupTool(loadRes, target)
+		if err != nil {
+			missing = append(missing, ToolFailure{Name: target, Error: err.Error()})
+			continue
+		}
+		found = append(found, t)
+	}
+
+	verified := tool.Verify(found)
+	tools := make([]ToolReport, 0, len(found))
+	for i, t := range found {
+		tools = append(tools, a.toolReport(t, verified[i]))
+	}
+
+	report := InfoReport{
+		Envelope: newEnvelope(OperationInfo, a.Context()),
+		Tools:    tools,
+		Missing:  missing,
+	}
+	report.Success = report.Err() == nil
+	return report
+}
+
+// toolStatus is the one mapping from a loaded tool's verification state to the
+// status vocabulary shared by inventory and info.
+func toolStatus(t tool.Tool, vr tool.VerificationResult) (status, errStr string) {
+	switch {
+	case !vr.Healthy:
+		return StatusBroken, vr.Error
+	case !t.CanUpdate():
+		return StatusLocal, ""
+	default:
+		return StatusOK, ""
+	}
+}
+
+func (a *App) toolReport(t tool.Tool, vr tool.VerificationResult) ToolReport {
+	status, errStr := toolStatus(t, vr)
+
+	return ToolReport{
+		Name:        t.Name(),
+		Path:        t.Path(),
+		Version:     t.Version(),
+		PackagePath: t.PackagePath(),
+		ModulePath:  t.ModulePath(),
+		GoVersion:   t.GoVersion(),
+		Status:      status,
+		Managed:     t.CanUpdate(),
+		Error:       errStr,
+	}
 }
 
 func (a *App) LoadTools() (tool.LoadResult, error) {
@@ -199,30 +264,13 @@ func (a *App) RunPlan(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	plan := tool.Plan(loadRes, args)
-	report := a.planReport(plan)
-	return a.Renderer.Plan(report)
+	return a.Renderer.Plan(a.planReport(tool.Plan(loadRes, args), len(args) > 0))
 }
 
-// skippedNames builds the shared skipped list used by both the plan and the
-// update report: selected but ineligible tools first (by tool name), then
-// invalid binaries (by filesystem path, since they have no tool name). Plan
-// and update must agree on this composition, so they share one builder.
-func skippedNames(skipped []tool.Tool, invalid []tool.InvalidBinary) []string {
-	names := make([]string, 0, len(skipped)+len(invalid))
-	for _, t := range skipped {
-		names = append(names, t.Name())
-	}
-	for _, inv := range invalid {
-		names = append(names, inv.Path)
-	}
-	return names
-}
-
-func (a *App) planReport(plan tool.PlanResult) PlanReport {
-	toUpdate := make([]PlanItem, 0, len(plan.ToUpdate))
+func (a *App) planReport(plan tool.PlanResult, filtered bool) PlanReport {
+	wouldUpdate := make([]PlanItem, 0, len(plan.ToUpdate))
 	for _, t := range plan.ToUpdate {
-		toUpdate = append(toUpdate, PlanItem{
+		wouldUpdate = append(wouldUpdate, PlanItem{
 			Name:          t.Name(),
 			PackagePath:   t.PackagePath(),
 			InstallTarget: t.InstallTarget(),
@@ -230,20 +278,29 @@ func (a *App) planReport(plan tool.PlanResult) PlanReport {
 		})
 	}
 
-	names := skippedNames(plan.Skipped, plan.Invalid)
-	skipped := make([]PlanItem, 0, len(names))
-	for _, name := range names {
-		skipped = append(skipped, PlanItem{Name: name})
+	skipped := make([]SkippedItem, 0, len(plan.Skipped)+len(plan.Invalid))
+	for _, t := range plan.Skipped {
+		skipped = append(skipped, SkippedItem{Name: t.Name(), Path: t.Path(), Reason: SkipReasonLocal})
+	}
+	if !filtered {
+		for _, inv := range plan.Invalid {
+			skipped = append(skipped, SkippedItem{
+				Name:   filepath.Base(inv.Path),
+				Path:   inv.Path,
+				Reason: SkipReasonInvalid,
+				Error:  inv.Message(),
+			})
+		}
 	}
 
-	return PlanReport{
-		OperationEnvelope: OperationEnvelope{
-			Operation: OperationCheck,
-			Success:   true,
-		},
-		WouldUpdate: toUpdate,
+	report := PlanReport{
+		Envelope:    newEnvelope(OperationCheck, a.Context()),
+		WouldUpdate: wouldUpdate,
 		Skipped:     skipped,
+		Summary:     PlanSummary{WouldUpdate: len(wouldUpdate), Skipped: len(skipped)},
 	}
+	report.Success = true
+	return report
 }
 
 func (a *App) RunUpdate(ctx context.Context, args []string) error {
@@ -252,61 +309,56 @@ func (a *App) RunUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 
-	// Only the terminal renderer streams live progress; the other three
-	// implement no ProgressSink, so onProgress stays nil and the captured
-	// output is never emitted live. Those modes keep only the tool name in
-	// the report's notes, not the text itself.
+	var onOutdated func(tool.OutdatedEvent)
+	if sink, ok := a.Renderer.(OutdatedSink); ok {
+		onOutdated = sink.OnOutdated
+	}
 	var onProgress func(tool.Progress)
 	if sink, ok := a.Renderer.(ProgressSink); ok {
 		onProgress = sink.OnProgress
 	}
 
-	// Outdated-first update: resolve the selected updatable tools, then install
-	// only the candidates a successful outdated check authorized. Resolution
-	// failures veto installation; they are reported as failures (preserving
-	// the existing non-zero exit behavior) rather than silent skips.
-	set := tool.ResolveUpdateCandidates(ctx, loadRes.Tools, args, a.Runner)
-
+	set := tool.ResolveUpdateCandidatesStream(ctx, loadRes.Tools, args, a.Runner, onOutdated)
 	results, duration, diagnostics := tool.UpdateCandidates(ctx, set.Candidates, a.Runner, onProgress)
-	report := a.updateReport(results, loadRes, set, duration, diagnostics)
-	return a.Renderer.Update(report)
+	return a.Renderer.Update(a.updateReport(results, loadRes, set, duration, diagnostics, len(args) > 0))
 }
 
-func (a *App) updateReport(results []tool.ToolUpdateResult, loadRes tool.LoadResult, set tool.CandidateSet, duration time.Duration, diagnostics []tool.Diagnostic) UpdateReport {
-	updated := make([]string, 0, len(results))
-	notes := make([]string, 0, len(results))
-	failed := make([]string, 0, len(results))
-	failedDetail := make([]ToolFailure, 0, len(results))
-	updatedDetail := make([]UpdatedToolDetail, 0, len(set.Candidates))
+func (a *App) updateReport(results []tool.ToolUpdateResult, loadRes tool.LoadResult, set tool.CandidateSet, duration time.Duration, diagnostics []tool.Diagnostic, filtered bool) UpdateReport {
+	resolved := make(map[string]string, len(set.Candidates))
+	for _, c := range set.Candidates {
+		resolved[c.Tool.Name()] = c.Version
+	}
 
+	updated := make([]UpdatedTool, 0, len(results))
+	failed := make([]ToolFailure, 0, len(results)+len(set.Failed))
 	for _, res := range results {
 		if res.Success {
-			updated = append(updated, res.Tool.Name())
-			if len(res.Notes) > 0 {
-				notes = append(notes, res.Tool.Name())
-			}
-		} else {
-			failed = append(failed, res.Tool.Name())
-			// Record the cause alongside the name. Resolution failures are
-			// reported separately as diagnostics below, but an install
-			// failure's reason is otherwise visible only in the terminal's
-			// live stream, which --json/--ci/--quiet never produce.
-			if res.Error != nil {
-				failedDetail = append(failedDetail, ToolFailure{
-					Name:  res.Tool.Name(),
-					Error: res.Error.Error(),
-				})
-			}
+			updated = append(updated, UpdatedTool{
+				Name:        res.Tool.Name(),
+				PackagePath: res.Tool.PackagePath(),
+				ModulePath:  res.Tool.ModulePath(),
+				Previous:    res.Tool.Version(),
+				Resolved:    resolved[res.Tool.Name()],
+				Output:      len(res.Notes) > 0,
+			})
+			continue
 		}
+		errStr := "install failed"
+		if res.Error != nil {
+			errStr = res.Error.Error()
+		}
+		failed = append(failed, ToolFailure{Name: res.Tool.Name(), Error: errStr})
 	}
 
-	upToDate := make([]string, 0, len(set.UpToDate))
+	upToDate := make([]ToolRef, 0, len(set.UpToDate))
 	for _, t := range set.UpToDate {
-		upToDate = append(upToDate, t.Name())
+		upToDate = append(upToDate, ToolRef{Name: t.Name(), Version: t.Version()})
 	}
+
+	skipped := a.skippedItems(loadRes, set.Skipped, !filtered)
 
 	for _, r := range set.Failed {
-		failed = append(failed, r.Tool.Name())
+		failed = append(failed, ToolFailure{Name: r.Tool.Name(), Error: r.Error.Error()})
 		diagnostics = append(diagnostics, tool.Diagnostic{
 			ToolName: r.Tool.Name(),
 			Category: "Outdated",
@@ -314,58 +366,46 @@ func (a *App) updateReport(results []tool.ToolUpdateResult, loadRes tool.LoadRes
 		})
 	}
 
-	// Index install results by tool name once so each candidate lookup is O(1)
-	// instead of a linear scan over the entire result set per candidate.
-	// Tool names are unique by construction (one entry per GOBIN file through
-	// discovery, preserved 1:1 through resolution and installation), so each
-	// name maps to exactly one result in practice. The first result wins on
-	// duplicates to preserve the legacy first-match behavior.
-	resultByName := make(map[string]tool.ToolUpdateResult, len(results))
-	for _, r := range results {
-		if _, exists := resultByName[r.Tool.Name()]; !exists {
-			resultByName[r.Tool.Name()] = r
-		}
+	diags := make([]Diagnostic, 0, len(diagnostics))
+	for _, d := range diagnostics {
+		diags = append(diags, Diagnostic{Tool: d.ToolName, Category: d.Category, Message: d.Message})
 	}
 
-	// Build installation detail per resolved candidate whose install succeeded.
-	// Each entry records the tool's previous installed version, the resolved
-	// version, and its paths. Failed installs stay confined to the failure
-	// reporting path above and must not surface as installations.
-	for _, c := range set.Candidates {
-		res, ok := resultByName[c.Tool.Name()]
-		if !ok || !res.Success {
-			continue
-		}
-		// Previous is the version installed before this run. res.Tool is the
-		// snapshot taken at Load time, so its Version() is exactly the
-		// pre-install version, which is the only source that still carries it
-		// once the install has already replaced the binary on disk.
-		updatedDetail = append(updatedDetail, UpdatedToolDetail{
-			Name:        c.Tool.Name(),
-			PackagePath: c.Tool.PackagePath(),
-			ModulePath:  c.Tool.ModulePath(),
-			Previous:    res.Tool.Version(),
-			Resolved:    c.Version,
-		})
-	}
-
-	// Skipped mirrors the plan operation: selected but ineligible (local)
-	// tools first, then invalid binaries, which are always reported.
-	skipped := skippedNames(set.Skipped, loadRes.Invalid)
-
-	return UpdateReport{
-		OperationEnvelope: OperationEnvelope{
-			Operation: OperationUpdate,
-			Success:   len(failed) == 0,
+	report := UpdateReport{
+		Envelope:    newEnvelope(OperationUpdate, a.Context()),
+		Updated:     updated,
+		UpToDate:    upToDate,
+		Skipped:     skipped,
+		Failed:      failed,
+		Diagnostics: diags,
+		DurationMS:  duration.Milliseconds(),
+		Summary: UpdateSummary{
+			Updated:  len(updated),
+			UpToDate: len(upToDate),
+			Skipped:  len(skipped),
+			Failed:   len(failed),
 		},
-		Updated:       updated,
-		UpToDate:      upToDate,
-		UpdatedDetail: updatedDetail,
-		Notes:         notes,
-		Skipped:       skipped,
-		Failed:        failed,
-		FailedDetail:  failedDetail,
-		Duration:      duration,
-		Diagnostics:   diagnostics,
 	}
+	report.Success = report.Err() == nil
+	return report
+}
+
+// skippedItems composes the shared skipped list: selected but ineligible tools
+// first (local development builds), then invalid binaries by filesystem path.
+func (a *App) skippedItems(loadRes tool.LoadResult, selected []tool.Tool, includeInvalid bool) []SkippedItem {
+	items := make([]SkippedItem, 0, len(selected)+len(loadRes.Invalid))
+	for _, t := range selected {
+		items = append(items, SkippedItem{Name: t.Name(), Path: t.Path(), Reason: SkipReasonLocal})
+	}
+	if includeInvalid {
+		for _, inv := range loadRes.Invalid {
+			items = append(items, SkippedItem{
+				Name:   filepath.Base(inv.Path),
+				Path:   inv.Path,
+				Reason: SkipReasonInvalid,
+				Error:  inv.Message(),
+			})
+		}
+	}
+	return items
 }

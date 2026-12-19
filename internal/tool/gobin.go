@@ -1,61 +1,83 @@
 package tool
 
 import (
+	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const goEnvTimeout = 10 * time.Second
 
 var ErrGobinResolution = errors.New("gobin resolution failed")
 
 // goEnvFunc runs a `go env` query and returns its raw stdout plus any error.
-// It exists as an injectable seam so the resolution logic can be exercised
-// deterministically in tests without invoking the real Go toolchain.
+// It exists as an injectable seam so resolution can be exercised
+// deterministically without invoking the real Go toolchain.
 type goEnvFunc func(args ...string) (string, error)
 
 func defaultGoEnv(args ...string) (string, error) {
-	out, err := exec.Command("go", args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), goEnvTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "go", args...).Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		return string(out), fmt.Errorf("go env timed out after %s", goEnvTimeout)
+	}
 	return string(out), err
 }
 
-func getGobin(env goEnvFunc) (string, error) {
-	out, err := env("env", "GOBIN")
-	if err == nil {
-		gobin := strings.TrimSpace(out)
-		if gobin != "" {
-			return gobin, nil
-		}
-	}
-
-	// GOBIN is either empty or failed to query; fall through to GOPATH
-	out, err = env("env", "GOPATH")
-	if err != nil {
-		return "", fmt.Errorf("failed to determine GOPATH: %w", ErrGobinResolution)
-	}
-	gopath := strings.TrimSpace(out)
-	if gopath == "" {
-		return "", fmt.Errorf("GOPATH is not set and GOBIN is empty: %w", ErrGobinResolution)
-	}
-	// A GOPATH may list several directories; binaries install to the first
-	// entry's bin directory, matching the go toolchain's own GOBIN default.
-	// SplitList uses the platform list separator (colon, semicolon on Windows).
-	// Empty entries carry no directory and are skipped rather than resolving
-	// to a relative path.
-	for _, entry := range filepath.SplitList(gopath) {
-		if entry == "" {
-			continue
-		}
-		return filepath.Join(entry, "bin"), nil
-	}
-	return "", fmt.Errorf("GOPATH has no usable entries and GOBIN is empty: %w", ErrGobinResolution)
+// GoEnv is the startup context resolved from one `go env` invocation.
+type GoEnv struct {
+	Gobin     string
+	GoVersion string
 }
 
-// GetGobin resolves the directory containing Go-installed binaries. It prefers
-// the GOBIN environment variable and falls back to $GOPATH/bin. Its externally
-// observable behavior is unchanged by the internal test seam: callers continue
-// to use the real Go toolchain via defaultGoEnv.
-func GetGobin() (string, error) {
-	return getGobin(defaultGoEnv)
+// GetGoEnv resolves GOBIN (falling back to the first GOPATH entry's bin
+// directory) and the Go toolchain version in a single subprocess.
+func GetGoEnv() (GoEnv, error) {
+	return getGoEnv(defaultGoEnv)
+}
+
+func getGoEnv(env goEnvFunc) (GoEnv, error) {
+	out, err := env("env", "-json", "GOBIN", "GOPATH", "GOVERSION")
+	if err != nil {
+		return GoEnv{}, fmt.Errorf("failed to query Go environment: %w", ErrGobinResolution)
+	}
+	return parseGoEnv(out)
+}
+
+// parseGoEnv applies the GOBIN→GOPATH fallback to one `go env -json` result.
+func parseGoEnv(out string) (GoEnv, error) {
+	var raw struct {
+		GOBIN     string
+		GOPATH    string
+		GOVERSION string
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return GoEnv{}, fmt.Errorf("failed to parse Go environment: %w", ErrGobinResolution)
+	}
+
+	gobin := strings.TrimSpace(raw.GOBIN)
+	if gobin == "" {
+		// A GOPATH may list several directories; binaries install to the first
+		// entry's bin directory, matching the go toolchain's own GOBIN default.
+		// SplitList uses the platform list separator (colon, semicolon on
+		// Windows); empty entries carry no directory and are skipped.
+		for _, entry := range filepath.SplitList(raw.GOPATH) {
+			if entry == "" {
+				continue
+			}
+			gobin = filepath.Join(entry, "bin")
+			break
+		}
+	}
+	if gobin == "" {
+		return GoEnv{}, fmt.Errorf("GOPATH is not set and GOBIN is empty: %w", ErrGobinResolution)
+	}
+
+	return GoEnv{Gobin: gobin, GoVersion: strings.TrimSpace(raw.GOVERSION)}, nil
 }

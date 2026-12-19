@@ -14,7 +14,7 @@ type VerificationResult struct {
 // executablePolicy is the platform executable predicate used by Verify. It is
 // a package-private seam so tests can observe which filename Verify judges
 // without depending on the host runtime.GOOS (the same pattern as
-// gobinResolver and cli's newApp). Production behavior is unchanged: it
+// goEnvResolver and cli's newApp). Production behavior is unchanged: it
 // defaults to isExecutable.
 var executablePolicy = isExecutable
 

@@ -1,37 +1,10 @@
-Go: goVERSION
+gobin: <TMP>/gobin
+go:    goVERSION
 
-Discovery
+UPDATE
+  hello  example.com/hello  go install example.com/hello@latest
+  world  example.com/world  go install example.com/world@latest
 
-  Gobin       : <TMP>/gobin
-  Executables : 4
-  Updatable   : 2
-  Local       : 1
-  Invalid     : 1
-
-Updatable tools:
-  • hello            v1.0.0
-  • world            v1.2.0
-
-Skipping local development binaries:
-  • localdev
-
-Would update
-
-  hello
-    Package : example.com/hello
-    Command : go install example.com/hello@latest
-
-  world
-    Package : example.com/world
-    Command : go install example.com/world@latest
-
-
-Skipped
-
-  • localdev
-  • <TMP>/gobin/notgo
-
-Summary
-
-Would update  2
-Skipped       2
+SKIP
+  localdev  LOCAL
+  notgo  INVALID
