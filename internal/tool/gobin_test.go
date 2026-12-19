@@ -8,131 +8,117 @@ import (
 	"testing"
 )
 
-type errTest string
+func TestGetGoEnvQueriesOnce(t *testing.T) {
+	var calls [][]string
+	env := func(args ...string) (string, error) {
+		calls = append(calls, args)
+		return `{"GOBIN":"","GOPATH":"/home/user/go","GOVERSION":"go1.27.5"}`, nil
+	}
 
-func (e errTest) Error() string { return string(e) }
+	got, err := getGoEnv(env)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Gobin != filepath.Join("/home/user/go", "bin") {
+		t.Errorf("Gobin = %q, want GOPATH/bin", got.Gobin)
+	}
+	if got.GoVersion != "go1.27.5" {
+		t.Errorf("GoVersion = %q, want go1.27.5", got.GoVersion)
+	}
+	if len(calls) != 1 || strings.Join(calls[0], " ") != "env -json GOBIN GOPATH GOVERSION" {
+		t.Errorf("calls = %v, want exactly one combined go env query", calls)
+	}
+}
 
-func TestGetGobin(t *testing.T) {
+func TestGetGoEnvQueryFailure(t *testing.T) {
+	env := func(args ...string) (string, error) {
+		return "", errors.New("boom")
+	}
+	_, err := getGoEnv(env)
+	if !errors.Is(err, ErrGobinResolution) {
+		t.Fatalf("expected ErrGobinResolution, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "failed to query Go environment") {
+		t.Errorf("error = %q, want query context", err)
+	}
+}
+
+func TestParseGoEnv(t *testing.T) {
 	tests := []struct {
-		name           string
-		gobinOut       string
-		gobinErr       error
-		gopathOut      string
-		gopathErr      error
-		wantPath       string
-		wantErrContain string
-		wantCalls      []string
+		name       string
+		out        string
+		wantGobin  string
+		wantGoVer  string
+		wantErrHas string
 	}{
 		{
-			name:      "Case A — GOBIN set",
-			gobinOut:  "/custom/bin\n",
-			gopathOut: "/home/user/go\n",
-			wantPath:  "/custom/bin",
-			wantCalls: []string{"GOBIN"},
+			name:      "GOBIN wins",
+			out:       `{"GOBIN":"/custom/bin","GOPATH":"/home/user/go","GOVERSION":"go1.27.5"}`,
+			wantGobin: "/custom/bin",
+			wantGoVer: "go1.27.5",
 		},
 		{
-			name:      "Case B — GOPATH fallback (GOBIN empty)",
-			gobinOut:  "\n",
-			gopathOut: "/home/user/go\n",
-			wantPath:  "/home/user/go/bin",
-			wantCalls: []string{"GOBIN", "GOPATH"},
+			name:      "GOPATH fallback",
+			out:       `{"GOBIN":"","GOPATH":"/home/user/go","GOVERSION":"go1.27.5"}`,
+			wantGobin: filepath.Join("/home/user/go", "bin"),
+			wantGoVer: "go1.27.5",
 		},
 		{
-			name:      "Case C — GOBIN query failure fallback",
-			gobinErr:  errTest("go env GOBIN failed"),
-			gopathOut: "/home/user/go\n",
-			wantPath:  "/home/user/go/bin",
-			wantCalls: []string{"GOBIN", "GOPATH"},
+			name:      "multi-entry GOPATH uses first entry",
+			out:       `{"GOBIN":"","GOPATH":"/first` + string(os.PathListSeparator) + `/second"}`,
+			wantGobin: filepath.Join("/first", "bin"),
 		},
 		{
-			name:           "Case D — empty GOPATH",
-			gobinOut:       "\n",
-			gopathOut:      "\n",
-			wantErrContain: "GOPATH is not set and GOBIN is empty",
-			wantCalls:      []string{"GOBIN", "GOPATH"},
+			name:      "empty GOPATH entries skipped",
+			out:       `{"GOBIN":"","GOPATH":"` + string(os.PathListSeparator) + `/second"}`,
+			wantGobin: filepath.Join("/second", "bin"),
 		},
 		{
-			name:           "Case E — GOPATH query failure",
-			gobinOut:       "\n",
-			gopathErr:      errTest("go env GOPATH failed"),
-			wantErrContain: "failed to determine GOPATH",
-			wantCalls:      []string{"GOBIN", "GOPATH"},
+			name:      "whitespace trimmed",
+			out:       `{"GOBIN":" /custom/bin\n","GOVERSION":" go1.27.5\n"}`,
+			wantGobin: "/custom/bin",
+			wantGoVer: "go1.27.5",
 		},
 		{
-			// A multi-entry GOPATH resolves to the first entry's bin,
-			// matching the go toolchain's own GOBIN default. Built with
-			// PathListSeparator so the expectation holds on every platform
-			// without restating the splitting rule under test.
-			name:      "Case F — multi-entry GOPATH uses first entry",
-			gobinOut:  "\n",
-			gopathOut: "/first" + string(os.PathListSeparator) + "/second\n",
-			wantPath:  filepath.Join("/first", "bin"),
-			wantCalls: []string{"GOBIN", "GOPATH"},
+			name:       "empty GOBIN and GOPATH",
+			out:        `{"GOBIN":"","GOPATH":""}`,
+			wantErrHas: "GOPATH is not set and GOBIN is empty",
 		},
 		{
-			// Empty entries carry no directory: a leading separator must
-			// not resolve to a relative path.
-			name:      "Case G — empty GOPATH entries skipped",
-			gobinOut:  "\n",
-			gopathOut: string(os.PathListSeparator) + "/second\n",
-			wantPath:  filepath.Join("/second", "bin"),
-			wantCalls: []string{"GOBIN", "GOPATH"},
+			name:       "only separators",
+			out:        `{"GOBIN":"","GOPATH":"` + string(os.PathListSeparator) + `"}`,
+			wantErrHas: "GOPATH is not set and GOBIN is empty",
 		},
 		{
-			// A GOPATH of only separators has no usable entry and must
-			// fail resolution instead of inventing a relative path.
-			name:           "Case H — all-empty GOPATH entries error",
-			gobinOut:       "\n",
-			gopathOut:      string(os.PathListSeparator) + "\n",
-			wantErrContain: "GOPATH has no usable entries",
-			wantCalls:      []string{"GOBIN", "GOPATH"},
+			name:       "invalid JSON",
+			out:        `not json`,
+			wantErrHas: "failed to parse Go environment",
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls []string
-			env := func(args ...string) (string, error) {
-				if len(args) >= 2 {
-					calls = append(calls, args[1])
-				}
-				if len(args) >= 2 && args[1] == "GOBIN" {
-					return tc.gobinOut, tc.gobinErr
-				}
-				if len(args) >= 2 && args[1] == "GOPATH" {
-					return tc.gopathOut, tc.gopathErr
-				}
-				return "", nil
-			}
-
-			got, err := getGobin(env)
-
-			if tc.wantErrContain != "" {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseGoEnv(tt.out)
+			if tt.wantErrHas != "" {
 				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tc.wantErrContain)
+					t.Fatalf("expected error containing %q, got nil", tt.wantErrHas)
 				}
 				if !errors.Is(err, ErrGobinResolution) {
-					t.Errorf("expected error to wrap ErrGobinResolution, got %v", err)
+					t.Errorf("expected ErrGobinResolution, got %v", err)
 				}
-				if !strings.Contains(err.Error(), tc.wantErrContain) {
-					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrContain)
+				if !strings.Contains(err.Error(), tt.wantErrHas) {
+					t.Errorf("error = %q, want substring %q", err, tt.wantErrHas)
 				}
-			} else {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				if got != tc.wantPath {
-					t.Errorf("getGobin = %q, want %q", got, tc.wantPath)
-				}
+				return
 			}
-
-			if len(calls) != len(tc.wantCalls) {
-				t.Fatalf("calls = %v, want %v", calls, tc.wantCalls)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
-			for i, call := range calls {
-				if call != tc.wantCalls[i] {
-					t.Errorf("call at index %d = %q, want %q (all calls: %v)", i, call, tc.wantCalls[i], calls)
-				}
+			if got.Gobin != tt.wantGobin {
+				t.Errorf("Gobin = %q, want %q", got.Gobin, tt.wantGobin)
+			}
+			if got.GoVersion != tt.wantGoVer {
+				t.Errorf("GoVersion = %q, want %q", got.GoVersion, tt.wantGoVer)
 			}
 		})
 	}

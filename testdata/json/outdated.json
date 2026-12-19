@@ -1,18 +1,37 @@
 {
   "operation": "outdated",
   "success": true,
+  "context": {
+    "gobin": "<TMP>/gobin",
+    "go_version": "goVERSION"
+  },
   "results": [
     {
       "name": "hello",
       "current": "v1.0.0",
       "latest": "v1.0.0",
-      "outdated": false
+      "status": "UP-TO-DATE"
     },
     {
       "name": "world",
       "current": "v1.2.0",
       "latest": "v1.3.0",
-      "outdated": true
+      "status": "OUTDATED"
     }
-  ]
+  ],
+  "skipped": [
+    {
+      "name": "notgo",
+      "path": "<TMP>/gobin/notgo",
+      "reason": "INVALID",
+      "error": "missing or unreadable build info: unrecognized file format"
+    }
+  ],
+  "summary": {
+    "managed_checked": 2,
+    "outdated": 1,
+    "up_to_date": 1,
+    "failed": 0,
+    "skipped": 1
+  }
 }

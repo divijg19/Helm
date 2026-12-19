@@ -5,17 +5,36 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
-	"github.com/divijg19/Helm/v2/internal/app"
-	"github.com/divijg19/Helm/v2/internal/tool"
+	"github.com/divijg19/Helm/internal/app"
+	"github.com/divijg19/Helm/internal/tool"
 )
 
 var (
-	version    = "v2.0.0"
+	version    = "devel"
 	commitHash = ""
 	buildDate  = ""
 )
+
+// readBuildInfo is a package-private seam so the version fallback is testable
+// without controlling the test binary's own build metadata.
+var readBuildInfo = debug.ReadBuildInfo
+
+// effectiveVersion returns the version injected at release time, falling back
+// to the version the Go toolchain recorded in build info. That fallback is
+// what makes `go install ...@vX.Y.Z` report the installed version instead of a
+// stale constant baked into the source.
+func effectiveVersion() string {
+	if version != "devel" {
+		return version
+	}
+	if info, ok := readBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 const (
 	ExitSuccess = 0
@@ -31,6 +50,8 @@ type cliOptions struct {
 	verbose    bool
 	plan       bool
 	positional []string
+	// literal holds arguments after "--"; they are tool names, never flags.
+	literal []string
 }
 
 // newApp constructs the application. It is a package-private seam so tests can
@@ -41,10 +62,10 @@ var newApp = app.NewApp
 
 // Run executes one CLI invocation and returns its process exit code.
 //
-// All supported names (`helm`, `Helm`, `update-go-tools`) are the same
-// executable copied under different names, so the invoked basename is not
-// inspected: there is no per-name dispatch, and every name must behave
-// identically. TestAliasUpdateGoToolsMatchesHelm in cmd/helm guards that.
+// Both supported names (`helm`, `update-go-tools`) are the same executable
+// copied under different names, so the invoked basename is not inspected:
+// there is no per-name dispatch, and both names must behave identically.
+// TestAliasUpdateGoToolsMatchesHelm in cmd/helm guards that.
 func Run(args []string) int {
 	ctx := context.Background()
 	opts, code := parseFlags(args)
@@ -52,22 +73,24 @@ func Run(args []string) int {
 		return code
 	}
 
-	operation, toolArgs := splitOperation(opts.positional)
-
-	// --help and --version answer before anything touches the toolchain.
-	// Building the App shells out to `go env` to resolve GOBIN, so deferring
-	// these until after that would make the two flags that exist to help a
-	// user with a broken environment fail with the same environment error
-	// (exit 3) and print nothing at all. Flag parsing still runs first, so
-	// an unknown flag is still a usage error regardless of --help.
-	switch operation {
-	case "--help", "-h":
-		printHelp()
-		return ExitSuccess
-	case "--version", "-v":
-		printVersion()
+	// --help and --version answer before anything touches the toolchain, and
+	// they win wherever they appear among recognized arguments. Building the
+	// App shells out to `go env` to resolve GOBIN, so deferring these until
+	// after that would make the two flags that exist to help a user with a
+	// broken environment fail with the same environment error (exit 3) and
+	// print nothing at all. Flag parsing still runs first, so an unknown flag
+	// is still a usage error regardless of --help.
+	if hv := helpVersion(opts.positional); hv != "" {
+		if hv == "--version" || hv == "-v" {
+			printVersion()
+		} else {
+			printHelp()
+		}
 		return ExitSuccess
 	}
+
+	operation, toolArgs := splitOperation(opts.positional)
+	toolArgs = append(toolArgs, opts.literal...)
 
 	mode, activeModes := resolveOutputMode(opts)
 
@@ -105,35 +128,24 @@ func Run(args []string) int {
 	// Explicit operations that accept no filters reject any positional
 	// outright: silently ignoring them would widen scope beyond what the
 	// user expressed (for example, copying a filtered update command onto
-	// --outdated or --list). --info consumes exactly one target.
+	// --outdated or --list). --info consumes one or more targets.
 	if operation == "--list" || operation == "--outdated" {
 		if len(toolArgs) > 0 {
 			fmt.Fprintf(os.Stderr, "Error: Option %s takes no tool names.\n", operation)
 			return ExitUsage
 		}
 	}
-	if operation == "--info" && len(toolArgs) > 1 {
-		fmt.Fprintln(os.Stderr, "Error: Option --info takes exactly one tool name.")
-		return ExitUsage
-	}
 	// The missing target is checked here rather than at dispatch so usage
-	// errors never render output: --info with no target must fail with an
-	// empty stdout exactly like --info with extra targets.
+	// errors never render output.
 	if operation == "--info" && len(toolArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "Error: Option --info requires a tool name.")
+		fmt.Fprintln(os.Stderr, "Error: Option --info requires at least one tool name.")
 		return ExitUsage
 	}
-	// The target must also resolve before anything renders: an unknown tool
-	// is an operational failure with an empty stdout, matching every other
-	// invalid invocation. RunInfo re-checks at dispatch and reports the
-	// same error, so this pre-check changes only when output appears.
-	if operation == "--info" {
-		if _, err := app.LookupTool(loadRes, toolArgs[0]); err != nil {
-			return fail("Error:", err)
-		}
+	// --info is self-contained, and a filtered operation names its own scope:
+	// the discovery context would repeat information they already carry.
+	if operation != "--info" && len(toolArgs) == 0 {
+		_ = renderer.Header(application.Context())
 	}
-
-	renderHeader(ctx, application, renderer, loadRes, mode)
 
 	switch operation {
 	case "--list":
@@ -148,7 +160,7 @@ func Run(args []string) int {
 		// An unknown tool name is an operational lookup failure, not a
 		// usage error: the invocation syntax is valid but the target does
 		// not resolve to a known tool.
-		if err := application.RunInfo(toolArgs[0]); err != nil {
+		if err := application.RunInfo(toolArgs); err != nil {
 			return fail("Error:", err)
 		}
 	}
@@ -173,7 +185,16 @@ func Run(args []string) int {
 func parseFlags(args []string) (cliOptions, int) {
 	opts := cliOptions{}
 	var positional []string
+	literal := false
 	for _, arg := range args {
+		if literal {
+			opts.literal = append(opts.literal, arg)
+			continue
+		}
+		if arg == "--" {
+			literal = true
+			continue
+		}
 		switch arg {
 		case "--json":
 			opts.jsonOutput = true
@@ -208,6 +229,18 @@ func splitOperation(positional []string) (string, []string) {
 		return positional[0], positional[1:]
 	}
 	return "", positional
+}
+
+// helpVersion returns the first help or version flag anywhere in the
+// positional arguments, or "" when neither was requested.
+func helpVersion(positional []string) string {
+	for _, arg := range positional {
+		switch arg {
+		case "--help", "-h", "--version", "-v":
+			return arg
+		}
+	}
+	return ""
 }
 
 // resolveOutputMode selects the effective output mode by precedence
@@ -251,20 +284,13 @@ func warnUnusedModifiers(opts cliOptions, operation string, mode app.RenderMode,
 	if opts.verbose && mode == app.ModeQuiet {
 		fmt.Fprintln(os.Stderr, "Warning: --verbose has no effect with --quiet.")
 	}
+	if opts.verbose && !opts.plan {
+		fmt.Fprintln(os.Stderr, "Warning: --verbose has no effect without --check/--dry-run.")
+	}
 	// The first active mode wins; the rest are reported as shadowed.
 	if len(activeModes) > 1 {
 		fmt.Fprintf(os.Stderr, "Warning: %s ignored; %s takes precedence.\n", strings.Join(activeModes[1:], " and "), activeModes[0])
 	}
-}
-
-func renderHeader(ctx context.Context, application *app.App, renderer app.Renderer, loadRes tool.LoadResult, mode app.RenderMode) {
-	hdr := app.HeaderInfo{Gobin: application.Gobin, LoadRes: loadRes}
-	if mode != app.ModeJSON && mode != app.ModeQuiet {
-		if goVer, err := getGoVersion(ctx, application.Runner); err == nil && goVer != "" {
-			hdr.GoVersion = goVer
-		}
-	}
-	_ = renderer.Header(hdr)
 }
 
 func fail(prefix string, err error) int {
@@ -272,65 +298,48 @@ func fail(prefix string, err error) int {
 	return ExitFailure
 }
 
-func getGoVersion(ctx context.Context, runner tool.Runner) (string, error) {
-	output, err := runner.Run(ctx, tool.Command{
-		Name: "go",
-		Args: []string{"env", "GOVERSION"},
-	})
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(output), nil
-}
-
 func printVersion() {
-	fmt.Printf("Helm %s\n", version)
+	fmt.Printf("Helm %s\n", effectiveVersion())
 	if commitHash != "" {
-		fmt.Printf("Commit    %s\n", commitHash)
+		fmt.Printf("  %-7s %s\n", "commit:", commitHash)
 	}
 	if buildDate != "" {
-		fmt.Printf("Built     %s\n", buildDate)
+		fmt.Printf("  %-7s %s\n", "built:", buildDate)
 	}
-	fmt.Println()
 }
 
 func printHelp() {
-	fmt.Printf(`Helm %s - Inspect, inventory, and update Go-managed tools
+	fmt.Printf(`Helm %s
+Inspect, inventory, and update Go tools installed with go install.
 
-Usage:
-    helm [tool...]
-    helm --list [--json|--ci|--quiet]
-    helm --check/--dry-run [--verbose|-V] [--json|--ci|--quiet]
-    helm --outdated [--json|--ci|--quiet]
-    helm --info <tool>
-    helm --json
-    helm --quiet | -q
-    helm --ci
-    helm --help | -h
-    helm --version | -v
+USAGE
+  helm [tool...]           update all or the named tools
+  helm --list              inventory with status and packages
+  helm --check|--dry-run   plan without executing
+  helm --outdated          check upstream releases
+  helm --info <tool...>    metadata for one or more tools
 
-Operations:
-    --list             List all Go-managed tools with versions, health status, and packages
-    --check/--dry-run  Summarize pending updates without executing them (aliases)
-    --outdated         Check upstream releases for installed tools
-    --info             Show detailed metadata for a specific tool
+MODIFIERS
+  --json                   machine-readable JSON
+  --ci                     deterministic ASCII output
+  --quiet, -q              suppress context and progress
+  --verbose, -V            add package detail to a plan
 
-Output modifiers:
-    --json       Emit machine-readable JSON for any operation
-    --quiet, -q  Suppress the discovery header and chatter; emit only the requested data and summary
-    --ci         Deterministic, ASCII-only, line-oriented terminal output
-    --verbose, -V  Detailed planning view (packages and install commands)
+OTHER
+  --help, -h               show this help
+  --version, -v            show version
 
-Utility:
-    --help       Display this help message
-    --version    Display version information
+NOTES
+  A bare modifier runs the default update in that mode.
+  -- ends flag parsing; later arguments are tool names.
+  --json wins over --ci, which wins over --quiet.
+  Flags with no effect print a Warning to stderr.
+  --list and --outdated take no tool names; --info takes one or more.
 
-Without arguments, updates all discovered Go tools.
-With one or more tool names, updates only those specified tools.
-Unknown tool names are rejected; --list and --outdated take no tool names
-and --info takes exactly one.
-When several output modes are given, --json wins over --ci, which wins
-over --quiet. Flags with no effect print a Warning to stderr.
-Exit codes: 0 success, 1 operation failure, 2 usage error, 3 environment error.
-`, version)
+EXIT CODES
+  0  success
+  1  operation failure
+  2  usage error
+  3  environment error
+`, effectiveVersion())
 }

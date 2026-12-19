@@ -2,13 +2,13 @@ package tool
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 
+	"golang.org/x/mod/module"
 	"golang.org/x/mod/semver"
 )
 
@@ -20,26 +20,30 @@ type OutdatedResult struct {
 	Error    error
 }
 
+// OutdatedEvent is one completed outdated check in completion order. Total is
+// the number of managed tools checked; Done counts completions.
+type OutdatedEvent struct {
+	Done   int
+	Total  int
+	Result OutdatedResult
+}
+
 type goListModule struct {
 	Path      string   `json:"Path"`
 	Version   string   `json:"Version"`
 	Retracted []string `json:"Retracted"`
 }
 
-var pseudoVersionRe = regexp.MustCompile(`-\d{14}-[0-9a-f]{12}$`)
-
 func isPseudoVersion(v string) bool {
-	return pseudoVersionRe.MatchString(v)
+	return module.IsPseudoVersion(v)
 }
 
 func pseudoVersionBase(v string) string {
-	// The base of a Go pseudo-version is the vMAJOR.MINOR.PATCH triple before
-	// the date component, so it can never end in "-0"; no normalization beyond
-	// cutting at the date is needed.
-	if idx := strings.Index(v, "-20"); idx != -1 {
-		return v[:idx]
+	base, err := module.PseudoVersionBase(v)
+	if err != nil {
+		return v
 	}
-	return v
+	return base
 }
 
 func isRetracted(version string, retracted []string) bool {
@@ -65,7 +69,7 @@ func isRetracted(version string, retracted []string) bool {
 
 // defaultOutdatedConcurrency is the bounded worker count used by CheckOutdated.
 //
-// Controlled measurements (see .opencode/) showed that unbounded concurrency
+// Controlled local measurements showed that unbounded concurrency
 // increases shared module-cache pressure with diminishing returns, while a
 // small bound around 4 materially reduced wall time for realistic tool
 // counts. This is an internal execution default, not a user-facing contract.
@@ -78,13 +82,24 @@ const defaultOutdatedConcurrency = 4
 // Tools that cannot be updated (local/devel) produce no result, exactly as in
 // the sequential contract. Per-tool failures remain attached to their tool.
 func CheckOutdated(ctx context.Context, tools []Tool, runner Runner) []OutdatedResult {
-	return checkOutdatedConcurrency(ctx, tools, runner, defaultOutdatedConcurrency)
+	return CheckOutdatedStream(ctx, tools, runner, nil)
+}
+
+// CheckOutdatedStream is CheckOutdated with a completion callback. Events are
+// serialized: onResult is never called concurrently, and the returned slice is
+// still in input order. A nil callback preserves CheckOutdated exactly.
+func CheckOutdatedStream(ctx context.Context, tools []Tool, runner Runner, onResult func(OutdatedEvent)) []OutdatedResult {
+	return checkOutdatedConcurrencyStream(ctx, tools, runner, defaultOutdatedConcurrency, onResult)
 }
 
 // checkOutdatedConcurrency is the internal execution primitive behind
 // CheckOutdated. It is separated so tests can exercise a specific worker count
 // (including 1, the sequential baseline) without changing the public API.
 func checkOutdatedConcurrency(ctx context.Context, tools []Tool, runner Runner, concurrency int) []OutdatedResult {
+	return checkOutdatedConcurrencyStream(ctx, tools, runner, concurrency, nil)
+}
+
+func checkOutdatedConcurrencyStream(ctx context.Context, tools []Tool, runner Runner, concurrency int, onResult func(OutdatedEvent)) []OutdatedResult {
 	if runner == nil {
 		runner = DefaultRunner{}
 	}
@@ -100,8 +115,22 @@ func checkOutdatedConcurrency(ctx context.Context, tools []Tool, runner Runner, 
 	}
 
 	results := make([]OutdatedResult, len(work))
-	if len(work) == 0 {
+	n := len(work)
+	if n == 0 {
 		return results
+	}
+
+	// Serialize the callback: workers finish concurrently, renderers do not.
+	var mu sync.Mutex
+	done := 0
+	emit := func(res OutdatedResult) {
+		if onResult == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		done++
+		onResult(OutdatedEvent{Done: done, Total: n, Result: res})
 	}
 
 	// If the context is already cancelled, do not launch workers. Each updatable
@@ -110,16 +139,17 @@ func checkOutdatedConcurrency(ctx context.Context, tools []Tool, runner Runner, 
 	if ctx.Err() != nil {
 		for i, toolIdx := range work {
 			t := tools[toolIdx]
-			results[i] = OutdatedResult{
+			res := OutdatedResult{
 				Tool:    t,
 				Current: t.Version(),
 				Error:   ctx.Err(),
 			}
+			results[i] = res
+			emit(res)
 		}
 		return results
 	}
 
-	n := len(work)
 	if concurrency > n {
 		concurrency = n
 	}
@@ -135,7 +165,9 @@ func checkOutdatedConcurrency(ctx context.Context, tools []Tool, runner Runner, 
 			defer wg.Done()
 			for workIdx := range jobs {
 				toolIdx := work[workIdx]
-				results[workIdx] = checkToolOutdated(ctx, tools[toolIdx], runner)
+				res := checkToolOutdated(ctx, tools[toolIdx], runner)
+				results[workIdx] = res
+				emit(res)
 			}
 		}()
 	}
@@ -171,8 +203,7 @@ func checkToolOutdated(ctx context.Context, t Tool, runner Runner) OutdatedResul
 	}
 
 	var mod goListModule
-	decoder := json.NewDecoder(strings.NewReader(output))
-	if err := decoder.Decode(&mod); err != nil {
+	if err := json.Unmarshal([]byte(output), &mod); err != nil {
 		return OutdatedResult{
 			Tool:    t,
 			Current: t.Version(),
@@ -222,12 +253,14 @@ func checkToolOutdated(ctx context.Context, t Tool, runner Runner) OutdatedResul
 	}
 
 	outdated := false
-	if semver.IsValid(normCurrent) && semver.IsValid(normLatest) {
-		outdated = semver.Compare(normLatest, normCurrent) > 0
-	} else {
-		// latest is known non-empty here: the empty case returned an error
-		// above, so only the string inequality can differ.
-		outdated = current != latest
+	if current != latest {
+		if semver.IsValid(normCurrent) && semver.IsValid(normLatest) {
+			outdated = semver.Compare(normLatest, normCurrent) > 0
+		} else {
+			// latest is known non-empty here: the empty case returned an error
+			// above, so only the string inequality can differ.
+			outdated = true
+		}
 	}
 
 	return OutdatedResult{

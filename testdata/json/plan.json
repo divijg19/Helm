@@ -1,6 +1,10 @@
 {
   "operation": "check",
   "success": true,
+  "context": {
+    "gobin": "<TMP>/gobin",
+    "go_version": "goVERSION"
+  },
   "would_update": [
     {
       "name": "hello",
@@ -17,10 +21,19 @@
   ],
   "skipped": [
     {
-      "name": "localdev"
+      "name": "localdev",
+      "path": "<TMP>/gobin/localdev",
+      "reason": "LOCAL"
     },
     {
-      "name": "<TMP>/gobin/notgo"
+      "name": "notgo",
+      "path": "<TMP>/gobin/notgo",
+      "reason": "INVALID",
+      "error": "missing or unreadable build info: unrecognized file format"
     }
-  ]
+  ],
+  "summary": {
+    "would_update": 2,
+    "skipped": 2
+  }
 }

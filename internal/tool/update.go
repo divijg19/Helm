@@ -30,7 +30,6 @@ type Progress struct {
 	Action  string // "Start", "Output", "Complete"
 	Line    string
 	Success bool
-	Notes   []string
 	Error   error
 }
 
@@ -69,6 +68,23 @@ func UpdateCandidates(ctx context.Context, candidates []UpdateCandidate, runner 
 // can contain those words without anything being wrong.
 func isFetchEvent(line string) bool {
 	return strings.HasPrefix(line, "go: downloading") || strings.HasPrefix(line, "go: extracting")
+}
+
+// diagnosticCategory classifies only lines the toolchain explicitly marks as
+// warnings or deprecations. A module path may contain those words, so a plain
+// substring match would invent diagnostics.
+func diagnosticCategory(line string) string {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.HasPrefix(lower, "go: warning:"):
+		if strings.Contains(lower, "deprecat") {
+			return "Deprecation"
+		}
+		return "Warning"
+	case strings.Contains(lower, " is deprecated"):
+		return "Deprecation"
+	}
+	return ""
 }
 
 // installTool executes one installation of t at the already-resolved version
@@ -121,42 +137,24 @@ func installTool(ctx context.Context, t Tool, resolvedVersion string, current, t
 			continue
 		}
 
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "deprecated") || strings.Contains(lower, "deprecation") {
+		if category := diagnosticCategory(line); category != "" {
 			diagnostics = append(diagnostics, Diagnostic{
 				ToolName: t.Name(),
-				Category: "Deprecation",
-				Message:  line,
-			})
-		} else if strings.Contains(lower, "warning") {
-			diagnostics = append(diagnostics, Diagnostic{
-				ToolName: t.Name(),
-				Category: "Warning",
+				Category: category,
 				Message:  line,
 			})
 		}
 	}
 
-	prog := Progress{
-		Current: current,
-		Total:   total,
-		Tool:    t,
-		Action:  "Complete",
-		Success: success,
-		Notes:   notes,
-		Error:   err,
-	}
-	// Every non-empty line already streamed live through OnLine when a
-	// progress sink is present (only the terminal renderer implements it),
-	// so a successful completion does not repeat them: the live subtree is
-	// the record, not an after-note. Failures keep the full notes so the
-	// error and its context stay co-located for triage. Revisit this if
-	// output filtering ever returns.
-	if onProgress != nil && success {
-		prog.Notes = nil
-	}
 	if onProgress != nil {
-		onProgress(prog)
+		onProgress(Progress{
+			Current: current,
+			Total:   total,
+			Tool:    t,
+			Action:  "Complete",
+			Success: success,
+			Error:   err,
+		})
 	}
 
 	return ToolUpdateResult{

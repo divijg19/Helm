@@ -1,44 +1,8 @@
-Go: goVERSION
-
-Discovery
-
-  Gobin       : <TMP>/gobin
-  Executables : 4
-  Updatable   : 2
-  Local       : 1
-  Invalid     : 1
-
-Updatable tools:
-  • hello            v1.0.0
-  • world            v1.2.0
-
-Skipping local development binaries:
-  • localdev
-
-Binary
-
-  hello
-
-Main Package Path
-
-  example.com/hello
-
-Module Path
-
-  example.com/hello
-
-Version
-
-  v1.0.0
-
-Go (Built with)
-
-  goVERSION
-
-Location
-
-  <TMP>/gobin/hello
-
-Can Update
-
-  true
+hello
+  package:  example.com/hello
+  module:   example.com/hello
+  version:  v1.0.0
+  go:       goVERSION
+  location: <TMP>/gobin/hello
+  status:   OK
+  managed:  yes

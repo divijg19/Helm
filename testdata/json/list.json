@@ -1,39 +1,53 @@
 {
   "operation": "list",
   "success": false,
-  "tools": [
+  "context": {
+    "gobin": "<TMP>/gobin",
+    "go_version": "goVERSION"
+  },
+  "entries": [
     {
       "name": "hello",
+      "path": "<TMP>/gobin/hello",
       "version": "v1.0.0",
       "package_path": "example.com/hello",
       "module_path": "example.com/hello",
-      "status": "Healthy"
+      "go_version": "goVERSION",
+      "status": "OK",
+      "managed": true
     },
     {
       "name": "localdev",
+      "path": "<TMP>/gobin/localdev",
       "version": "(devel)",
       "package_path": "example.com/localdev",
       "module_path": "example.com/localdev",
-      "status": "Local"
+      "go_version": "goVERSION",
+      "status": "LOCAL",
+      "managed": false
     },
     {
       "name": "world",
+      "path": "<TMP>/gobin/world",
       "version": "v1.2.0",
       "package_path": "example.com/world",
       "module_path": "example.com/world",
-      "status": "Healthy"
-    }
-  ],
-  "invalid": [
+      "go_version": "goVERSION",
+      "status": "OK",
+      "managed": true
+    },
     {
+      "name": "notgo",
       "path": "<TMP>/gobin/notgo",
-      "message": "missing or unreadable build info"
+      "status": "INVALID",
+      "managed": false,
+      "error": "missing or unreadable build info: unrecognized file format"
     }
   ],
   "summary": {
-    "healthy": 2,
+    "ok": 2,
     "local": 1,
-    "invalid": 1,
-    "unhealthy": 0
+    "broken": 0,
+    "invalid": 1
   }
 }

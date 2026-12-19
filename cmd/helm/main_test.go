@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"debug/buildinfo"
-	"encoding/json"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"os"
@@ -14,13 +14,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/divijg19/Helm/v2/internal/testutil"
+	"github.com/divijg19/Helm/internal/testutil"
 )
 
 var (
 	binaryPath       string
 	compatBinaryPath string
-	upperBinaryPath  string
 	updateFlag       = flag.Bool("update", false, "update golden files")
 )
 
@@ -35,7 +34,7 @@ func TestMain(m *testing.M) {
 	}
 
 	binaryPath = filepath.Join(tmp, "helm")
-	build := exec.Command("go", "build", "-ldflags=-X=github.com/divijg19/Helm/v2/internal/cli.version=v1.9.0-test -X=github.com/divijg19/Helm/v2/internal/cli.commitHash=abc1234 -X=github.com/divijg19/Helm/v2/internal/cli.buildDate=2026-08-16", "-o", binaryPath, ".")
+	build := exec.Command("go", "build", "-ldflags=-X=github.com/divijg19/Helm/internal/cli.version=v1.9.0-test -X=github.com/divijg19/Helm/internal/cli.commitHash=abc1234 -X=github.com/divijg19/Helm/internal/cli.buildDate=2026-08-16", "-o", binaryPath, ".")
 	build.Stdout = os.Stdout
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
@@ -48,11 +47,6 @@ func TestMain(m *testing.M) {
 	// resolution (basename extraction) is what differs, not the binary.
 	compatBinaryPath = filepath.Join(tmp, "update-go-tools")
 	if err := copyFile(binaryPath, compatBinaryPath); err != nil {
-		os.RemoveAll(tmp)
-		panic("copy failed: " + err.Error())
-	}
-	upperBinaryPath = filepath.Join(tmp, "Helm")
-	if err := copyFile(binaryPath, upperBinaryPath); err != nil {
 		os.RemoveAll(tmp)
 		panic("copy failed: " + err.Error())
 	}
@@ -110,19 +104,23 @@ func copyFile(src, dst string) error {
 
 var (
 	goVersionRe = regexp.MustCompile(`go1\.\d+(\.\d+)?(-[A-Za-z0-9:\.]+)?`)
-	// durationRe masks only the summary Duration line (label width 14, so
-	// "Duration" plus six spaces). A broad N.Ns pattern would also mask
-	// version-like or path substrings elsewhere and hide real drift. The
-	// optional minutes group is required: formatDuration switches to "XmY.Zs"
-	// at one minute, so a mask that only matched seconds would leave the
-	// minute form unmasked and fail the golden on any slow run.
-	durationRe = regexp.MustCompile(`(?m)^Duration\s+(\d+m)?\d+\.\d+s`)
+	// durationRe masks the wall-clock duration in summary lines. A broad
+	// N.Ns pattern would also mask version-like or path substrings elsewhere
+	// and hide real drift. The optional minutes group is required:
+	// formatDuration switches to "XmY.Zs" at one minute.
+	durationRe = regexp.MustCompile(`(Duration\s+|· )((?:\d+m)?\d+\.\d+s)`)
+	// JSON durations are wall-clock values too; masking them keeps the wire
+	// golden valid JSON while still pinning every other field.
+	durationMSRe = regexp.MustCompile(`"duration_ms": \d+`)
+	durationKVRe = regexp.MustCompile(`duration=\S+`)
 )
 
 func normalizeOutput(t *testing.T, gobinDir, s string) string {
 	t.Helper()
 	s = goVersionRe.ReplaceAllString(s, "goVERSION")
-	s = durationRe.ReplaceAllString(s, "Duration      0.0s")
+	s = durationRe.ReplaceAllString(s, "${1}<DURATION>")
+	s = durationMSRe.ReplaceAllString(s, `"duration_ms": 0`)
+	s = durationKVRe.ReplaceAllString(s, "duration=<DURATION>")
 	parent := filepath.Dir(gobinDir)
 	escaped := regexp.QuoteMeta(parent)
 	s = regexp.MustCompile(escaped).ReplaceAllString(s, "<TMP>")
@@ -202,6 +200,18 @@ func TestHelp(t *testing.T) {
 	result := runCLI(t, f.Env(), "--help")
 	got := normalizeOutput(t, f.GobinDir, result.stdout)
 	checkGolden(t, got, "", goldenPath("help"), "")
+
+	// Help wins wherever it appears among recognized arguments.
+	late := runCLI(t, f.Env(), "hello", "--help")
+	if late.code != 0 || !strings.Contains(late.stdout, "USAGE") {
+		t.Errorf("late --help: code=%d stdout:\n%s", late.code, late.stdout)
+	}
+
+	// After -- it is a tool name, not a flag.
+	literal := runCLI(t, f.Env(), "--", "--help")
+	if literal.code != 2 || strings.Contains(literal.stdout, "USAGE") {
+		t.Errorf("-- --help: code=%d stdout:\n%s", literal.code, literal.stdout)
+	}
 }
 
 func TestVersion(t *testing.T) {
@@ -254,6 +264,67 @@ func TestInfoTool(t *testing.T) {
 	}
 }
 
+func TestInfoMultipleTools(t *testing.T) {
+	f := testutil.NewFixture(t)
+
+	all := runCLI(t, f.Env(), "--info", "hello", "world", "--json")
+	if all.code != 0 {
+		t.Fatalf("multi info exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", all.code, all.stdout, all.stderr)
+	}
+	var doc struct {
+		Success bool `json:"success"`
+		Tools   []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		Missing []struct {
+			Name string `json:"name"`
+		} `json:"missing"`
+	}
+	if err := json.Unmarshal([]byte(all.stdout), &doc); err != nil {
+		t.Fatalf("cannot parse multi info JSON: %v\n%s", err, all.stdout)
+	}
+	if !doc.Success || len(doc.Tools) != 2 || len(doc.Missing) != 0 {
+		t.Errorf("multi info = %+v, want two tools, no missing, success", doc)
+	}
+
+	partial := runCLI(t, f.Env(), "--info", "hello", "nosuch", "--json")
+	if partial.code != 1 {
+		t.Errorf("partial info exit = %d, want 1", partial.code)
+	}
+	doc = struct {
+		Success bool `json:"success"`
+		Tools   []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		Missing []struct {
+			Name string `json:"name"`
+		} `json:"missing"`
+	}{}
+	if err := json.Unmarshal([]byte(partial.stdout), &doc); err != nil {
+		t.Fatalf("cannot parse partial info JSON: %v\n%s", err, partial.stdout)
+	}
+	if doc.Success || len(doc.Tools) != 1 || len(doc.Missing) != 1 || doc.Missing[0].Name != "nosuch" {
+		t.Errorf("partial info = %+v, want hello plus missing nosuch", doc)
+	}
+
+	dup := runCLI(t, f.Env(), "--info", "hello", "hello", "--json")
+	doc = struct {
+		Success bool `json:"success"`
+		Tools   []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		Missing []struct {
+			Name string `json:"name"`
+		} `json:"missing"`
+	}{}
+	if err := json.Unmarshal([]byte(dup.stdout), &doc); err != nil {
+		t.Fatalf("cannot parse duplicate info JSON: %v\n%s", err, dup.stdout)
+	}
+	if len(doc.Tools) != 1 || len(doc.Missing) != 0 {
+		t.Errorf("duplicate targets = %+v, want one hello and no missing", doc)
+	}
+}
+
 func TestDefaultUpdate(t *testing.T) {
 	f := testutil.NewFixture(t)
 	result := runCLI(t, f.Env())
@@ -265,8 +336,8 @@ func TestDefaultUpdate(t *testing.T) {
 	// The hermetic module cache guarantees a real fetch on every run, so
 	// the golden would silently lose the transparency feature if the
 	// toolchain stopped emitting fetch events or Helm filtered them again.
-	if !strings.Contains(result.stdout, "go: downloading example.com/world v1.3.0") {
-		t.Errorf("expected live fetch subtree in update output:\n%s", result.stdout)
+	if !strings.Contains(result.stderr, "go: downloading example.com/world v1.3.0") {
+		t.Errorf("expected live fetch subtree on stderr:\n%s", result.stderr)
 	}
 }
 
@@ -302,17 +373,28 @@ func TestDefaultUpdateFiltered(t *testing.T) {
 		t.Fatalf("exit code: expected 0, got %d\nstdout:\n%s\nstderr:\n%s", result.code, result.stdout, result.stderr)
 	}
 
+	type skipped struct {
+		Name   string `json:"name"`
+		Path   string `json:"path"`
+		Reason string `json:"reason"`
+	}
 	var report struct {
-		Updated  []string `json:"updated"`
-		UpToDate []string `json:"up_to_date"`
-		Failed   []string `json:"failed"`
-		Skipped  []string `json:"skipped"`
+		Updated []struct {
+			Name string `json:"name"`
+		} `json:"updated"`
+		UpToDate []struct {
+			Name string `json:"name"`
+		} `json:"up_to_date"`
+		Failed []struct {
+			Name string `json:"name"`
+		} `json:"failed"`
+		Skipped []skipped `json:"skipped"`
 	}
 	if err := json.Unmarshal([]byte(result.stdout), &report); err != nil {
 		t.Fatalf("cannot parse update JSON: %v\n%s", err, result.stdout)
 	}
 
-	if !slices.Equal(report.Updated, []string{"world"}) {
+	if len(report.Updated) != 1 || report.Updated[0].Name != "world" {
 		t.Errorf("updated = %v, want [world] only", report.Updated)
 	}
 	// The scope assertion: hello is current, so if the filter were ignored it
@@ -326,13 +408,12 @@ func TestDefaultUpdateFiltered(t *testing.T) {
 	if len(report.Failed) != 0 {
 		t.Errorf("failed = %v, want empty", report.Failed)
 	}
-	// Skipped carries invalid binaries, which are always reported. It must not
-	// carry localdev: that tool is ineligible, but it was not selected either,
-	// so reporting it would mean the selection had been widened.
-	if !slices.Contains(report.Skipped, f.Gobin("notgo")) {
-		t.Errorf("skipped = %v, want it to contain the invalid binary path", report.Skipped)
+	// A filtered operation reports only its selection: unrelated invalid
+	// binaries and unselected local tools stay out of skipped.
+	if slices.ContainsFunc(report.Skipped, func(s skipped) bool { return s.Path == f.Gobin("notgo") }) {
+		t.Errorf("skipped = %v, want it to exclude the unrelated invalid binary", report.Skipped)
 	}
-	if slices.Contains(report.Skipped, f.Gobin("localdev")) {
+	if slices.ContainsFunc(report.Skipped, func(s skipped) bool { return s.Name == "localdev" }) {
 		t.Errorf("skipped = %v, want it to exclude the unselected local tool", report.Skipped)
 	}
 
@@ -342,6 +423,51 @@ func TestDefaultUpdateFiltered(t *testing.T) {
 	}
 	if got := installedVersion(t, f.Gobin("hello")); got != "v1.0.0" {
 		t.Errorf("hello version = %q, want v1.0.0 (unselected tool must not be touched)", got)
+	}
+}
+
+// TestMultipleToolFilters proves several positional names select several
+// tools: the plan lists both, and the update reports one updated and one
+// already current without touching anything else.
+func TestMultipleToolFilters(t *testing.T) {
+	f := testutil.NewFixture(t)
+
+	plan := runCLI(t, f.Env(), "--check", "hello", "world")
+	if plan.code != 0 {
+		t.Fatalf("plan exit = %d, want 0\nstdout:\n%s", plan.code, plan.stdout)
+	}
+	for _, name := range []string{"hello", "world"} {
+		if !strings.Contains(plan.stdout, name) {
+			t.Errorf("plan must include %s:\n%s", name, plan.stdout)
+		}
+	}
+
+	result := runCLI(t, f.Env(), "world", "hello", "--json")
+	if result.code != 0 {
+		t.Fatalf("update exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", result.code, result.stdout, result.stderr)
+	}
+	var report struct {
+		Updated []struct {
+			Name string `json:"name"`
+		} `json:"updated"`
+		UpToDate []struct {
+			Name string `json:"name"`
+		} `json:"up_to_date"`
+	}
+	if err := json.Unmarshal([]byte(result.stdout), &report); err != nil {
+		t.Fatalf("cannot parse update JSON: %v\n%s", err, result.stdout)
+	}
+	if len(report.Updated) != 1 || report.Updated[0].Name != "world" {
+		t.Errorf("updated = %+v, want [world]", report.Updated)
+	}
+	if len(report.UpToDate) != 1 || report.UpToDate[0].Name != "hello" {
+		t.Errorf("up_to_date = %+v, want [hello]", report.UpToDate)
+	}
+	if got := installedVersion(t, f.Gobin("world")); got != "v1.3.0" {
+		t.Errorf("world version = %q, want v1.3.0", got)
+	}
+	if got := installedVersion(t, f.Gobin("hello")); got != "v1.0.0" {
+		t.Errorf("hello version = %q, want v1.0.0 (already current)", got)
 	}
 }
 
@@ -426,25 +552,31 @@ func TestQuietListSuppressesHeader(t *testing.T) {
 	f := testutil.NewFixture(t)
 	quiet := runCLI(t, f.Env(), "--list", "-q")
 	normal := runCLI(t, f.Env(), "--list")
-	if strings.Contains(quiet.stdout, "Discovery") || strings.Contains(quiet.stdout, "Go:") {
-		t.Errorf("quiet --list must suppress the discovery header:\n%s", quiet.stdout)
+	if strings.HasPrefix(quiet.stdout, "gobin") {
+		t.Errorf("quiet --list must suppress the discovery context:\n%s", quiet.stdout)
 	}
-	if !strings.Contains(quiet.stdout, "NAME") || !strings.Contains(quiet.stdout, "Summary") {
-		t.Errorf("quiet --list must still emit the table and summary:\n%s", quiet.stdout)
+	if !strings.Contains(quiet.stdout, "NAME") || !strings.Contains(quiet.stdout, "STATUS") {
+		t.Errorf("quiet --list must still emit the table:\n%s", quiet.stdout)
 	}
-	if !strings.Contains(normal.stdout, "Discovery") {
-		t.Errorf("non-quiet --list must include the discovery header (sanity):\n%s", normal.stdout)
+	if strings.Contains(quiet.stdout, "Summary") {
+		t.Errorf("quiet --list must not repeat a summary block:\n%s", quiet.stdout)
+	}
+	if !strings.HasPrefix(normal.stdout, "gobin") {
+		t.Errorf("non-quiet --list must include the discovery context (sanity):\n%s", normal.stdout)
 	}
 }
 
 func TestQuietOutdatedSuppressesHeader(t *testing.T) {
 	f := testutil.NewFixture(t)
 	result := runCLI(t, f.Env(), "--outdated", "-q")
-	if strings.Contains(result.stdout, "Discovery") || strings.Contains(result.stdout, "Go:") {
-		t.Errorf("quiet --outdated must suppress the discovery header:\n%s", result.stdout)
+	if strings.HasPrefix(result.stdout, "gobin") {
+		t.Errorf("quiet --outdated must suppress the discovery context:\n%s", result.stdout)
 	}
-	if !strings.Contains(result.stdout, "NAME") || !strings.Contains(result.stdout, "Summary") {
-		t.Errorf("quiet --outdated must still emit the table and summary:\n%s", result.stdout)
+	if !strings.Contains(result.stdout, "NAME") || !strings.Contains(result.stdout, "STATUS") {
+		t.Errorf("quiet --outdated must still emit the table:\n%s", result.stdout)
+	}
+	if strings.Contains(result.stdout, "Summary") {
+		t.Errorf("quiet --outdated must not repeat a summary block:\n%s", result.stdout)
 	}
 }
 
@@ -500,8 +632,10 @@ func TestInfoJSON(t *testing.T) {
 	if result.code != 0 {
 		t.Errorf("exit code: expected 0, got %d", result.code)
 	}
-	if strings.Contains(got, `"operation"`) || strings.Contains(got, `"success"`) {
-		t.Errorf("--info --json must stay a bare ToolReport without the operation envelope:\n%s", got)
+	for _, want := range []string{`"operation": "info"`, `"success": true`, `"tools": [`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected %s in --info --json:\n%s", want, got)
+		}
 	}
 }
 
@@ -536,6 +670,11 @@ func TestDiscardedModifiersWarn(t *testing.T) {
 	}
 	if verbose.code != 0 {
 		t.Errorf("--check --json --verbose must still plan cleanly, got exit %d", verbose.code)
+	}
+
+	noPlan := runCLI(t, f.Env(), "--list", "--verbose")
+	if !strings.Contains(noPlan.stderr, "Warning: --verbose has no effect without --check/--dry-run.") {
+		t.Errorf("expected dropped-verbose warning outside a plan, got stderr:\n%s", noPlan.stderr)
 	}
 
 	quiet := runCLI(t, f.Env(), "--check", "--quiet", "--verbose")
@@ -599,10 +738,13 @@ func TestOutdatedResolutionFailureExitsNonZero(t *testing.T) {
 		t.Errorf("exit code: expected non-zero for failed resolution, got 0\nstdout:\n%s", result.stdout)
 	}
 	got := normalizeOutput(t, f.GobinDir, result.stdout)
-	for _, want := range []string{"Failed        2", "Up-to-date    0", "Outdated      0"} {
+	for _, want := range []string{"hello", "world", "FAILED", "SKIPPED"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected %q in outdated failure output:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "up-to-date") {
+		t.Errorf("failed resolution must not be reported as up-to-date:\n%s", got)
 	}
 }
 
@@ -696,11 +838,10 @@ func TestInfoNoName(t *testing.T) {
 	}
 }
 
-// TestExplicitOpsRejectPositionals pins the v1.9.5 filter-scope contract:
-// --list and --outdated accept no tool names, and --info accepts exactly
-// one. Extra positionals are usage errors with no report on stdout, so a
-// filtered update command can never be pasted onto an explicit operation
-// and silently widen scope.
+// TestExplicitOpsRejectPositionals pins the filter-scope contract:
+// --list and --outdated accept no tool names. Extra positionals are usage
+// errors with no report on stdout, so a filtered update command can never be
+// pasted onto an explicit operation and silently widen scope.
 func TestExplicitOpsRejectPositionals(t *testing.T) {
 	f := testutil.NewFixture(t)
 	cases := [][]string{
@@ -708,7 +849,6 @@ func TestExplicitOpsRejectPositionals(t *testing.T) {
 		{"--list", "nosuchtool"},
 		{"--outdated", "hello"},
 		{"--outdated", "nosuchtool"},
-		{"--info", "hello", "extra"},
 	}
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -735,18 +875,6 @@ func TestAliasUpdateGoToolsMatchesHelm(t *testing.T) {
 	}
 	if helm.stdout != compat.stdout {
 		t.Errorf("update-go-tools alias must produce identical --version output to helm:\nhelm:\n%s\nupdate-go-tools:\n%s", helm.stdout, compat.stdout)
-	}
-}
-
-func TestAliasUpperCaseHelmMatchesHelm(t *testing.T) {
-	f := testutil.NewFixture(t)
-	helm := runCLI(t, f.Env(), "--version")
-	upper := runBinary(t, upperBinaryPath, f.Env(), "--version")
-	if helm.code != upper.code {
-		t.Errorf("exit code mismatch: helm=%d Helm=%d", helm.code, upper.code)
-	}
-	if helm.stdout != upper.stdout {
-		t.Errorf("Helm alias must produce identical --version output to helm:\nhelm:\n%s\nHelm:\n%s", helm.stdout, upper.stdout)
 	}
 }
 

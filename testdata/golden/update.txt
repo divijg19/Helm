@@ -1,37 +1,12 @@
-Go: goVERSION
+gobin: <TMP>/gobin
+go:    goVERSION
 
-Discovery
+UPDATED
+  world (v1.2.0 → v1.3.0)
+UP-TO-DATE
+  hello
+SKIPPED
+  localdev (LOCAL)
+  notgo (INVALID)
 
-  Gobin       : <TMP>/gobin
-  Executables : 4
-  Updatable   : 2
-  Local       : 1
-  Invalid     : 1
-
-Updatable tools:
-  • hello            v1.0.0
-  • world            v1.2.0
-
-Skipping local development binaries:
-  • localdev
-
-[01/01] world              v1.2.0 → v1.3.0  go: downloading example.com/world v1.3.0
-           ✓
-
-Skipped
-
-  • localdev
-  • <TMP>/gobin/notgo
-
-Installations
-
-  example.com/world@v1.3.0
-    world (v1.2.0 → v1.3.0) example.com/world
-
-Summary
-
-Updated       1
-Up-to-date    1
-Skipped       2
-Failed        0
-Duration      0.0s
+updated 1 · up-to-date 1 · skipped 2 · failed 0 · <DURATION>

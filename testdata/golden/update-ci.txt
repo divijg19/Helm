@@ -1,17 +1,8 @@
 gobin: <TMP>/gobin
-go-version: goVERSION
-executables: 4
-updatable: 2
-local: 1
-invalid: 1
+go: goVERSION
 
-updated: world
-up-to-date: hello
-skipped: localdev
-skipped: <TMP>/gobin/notgo
-note: world
-
-updated-count: 1
-up-to-date-count: 1
-skipped-count: 2
-failed-count: 0
+updated: world previous=v1.2.0 resolved=v1.3.0 package=example.com/world output=true
+up-to-date: hello version=v1.0.0
+skip: localdev reason=LOCAL
+skip: notgo reason=INVALID
+summary updated=1 up-to-date=1 skipped=2 failed=0 duration=<DURATION>

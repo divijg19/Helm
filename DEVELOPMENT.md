@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Go 1.26 or later
+- Go 1.27 or later
 - The `go` toolchain on `PATH` (used by `helm` at runtime for `go env`,
   `go list`, and `go install`; `--help` and `--version` are the only
   invocations that work without it)
@@ -14,14 +14,24 @@ go build ./...
 ```
 
 The CI `verify` job runs this same whole-module build plus a `gofmt` gate,
-`go vet`, and both test suites; replicate all of it before pushing.
+`go vet`, and the race-enabled test suite; replicate all of it before pushing.
 
 ## Test
 
 ```bash
-go test -count=1 ./...
 go test -race -count=1 ./...
 ```
+
+The plain (non-race) run is optional locally; CI keeps only the race build so
+the same tests are not executed twice.
+
+### Output contracts
+
+Terminal install events go to stderr; the outdated matrix redraws stdout only
+on a TTY; final reports go to stdout. `cmd/helm` goldens pin stdout, and stderr
+expectations stay explicit in tests. Keep that split when adding streaming: a
+renderer that writes install progress to stdout breaks redirection even when
+its text looks correct.
 
 ## Golden files
 
@@ -45,29 +55,17 @@ rather than blocking, so it is a safety net and not a hard dependency.
 ```bash
 gofmt -l .
 go vet ./...
-staticcheck ./...
 golangci-lint run
 ```
 
-CI runs the same tools with its own configuration (see
-`.github/workflows/ci.yml`), which is not identical to running them bare:
-
-- `golangci-lint` is pinned to a release (`v2.13`), so a newer local version
-  may report findings CI does not.
-- `staticcheck` runs with `version: latest` — CI floats, not your checkout — and
-  with a reduced check set. To reproduce CI exactly, run:
-
-  ```bash
-  staticcheck -checks=all,-ST1000,-ST1003,-ST1016,-ST1020,-ST1021,-ST1022,-ST1023 ./...
-  ```
-
-  Plain `staticcheck ./...` enables seven style checks CI disables (ST1000,
-  ST1003, ST1016, ST1020-ST1023), so a clean CI run is not proof that the
-  bare command is clean.
+CI pins `golangci-lint` to v2.16 and runs it with `.golangci.yml`, which enables
+govet, ineffassign, staticcheck, and unused. Staticcheck's check set lives in
+that file too, so one tool reproduces the CI gate; there is no separate
+staticcheck step to drift from it.
 
 CI gates a push with two required jobs, and both must pass: `verify`
-(formatting, vet, build, and both test suites) and `lint` (golangci-lint and
-staticcheck).
+(formatting, vet, build, and the race-enabled test suite) and `lint`
+(golangci-lint).
 
 ## Testing the outdated-first update contract
 
@@ -96,40 +94,29 @@ first-party installer (`install.sh`) downloads and verifies those artifacts.
 Do not create a release by pushing to a branch.
 
 The reported binary version is injected at release time: GoReleaser passes the
-tag via `ldflags` into `github.com/divijg19/Helm/v2/internal/cli.version` (see `.goreleaser.yml`).
-The `version` default in source is a local-build fallback, not a release
-mechanism: a plain `go build` reports whatever the constant says. It is
-currently set to the in-development `v2.0.0`, so bump it only when that is
-what a local build should claim — never as a substitute for the release
-`ldflags`, which is the only thing that makes a published build report its
-real tag. End-to-end tests pin their own version through `ldflags` the same
-way.
+tag via `ldflags` into `github.com/divijg19/Helm/internal/cli.version` (see
+`.goreleaser.yml`). When no tag is injected, `--version` falls back to the
+version the Go toolchain records in build info, so a `go install ...@vX.Y.Z`
+build reports `vX.Y.Z` and a plain local build reports `devel`. End-to-end
+tests pin their own version through `ldflags` the same way.
 
-### Major versions require a `/vN` module path suffix
+### Stay below v1.0.0
 
-Go enforces semantic import versioning. If `go.mod` declares
-`module github.com/divijg19/Helm` and you tag `v2.0.0`, the module proxy
-rejects the tag outright:
+Helm is pre-1.0: releases are `v0.y.z`, and minor releases may contain breaking
+changes. Do not tag `v1.0.0` or later while the module path has no `/vN`
+suffix. If the project ever crosses that line, the module path, every import,
+every `-X` ldflag target, and the docs must move to `/v2` (or the matching
+major suffix) in lockstep; otherwise the proxy rejects the tag and
+`go install ...@latest` silently keeps serving the last v1 version.
 
-```
-invalid version: module contains a go.mod file, so module path must match
-major version ("github.com/divijg19/Helm/v2")
-```
+The v1+ tags and releases were retired in favour of the v0.3.0 line. The Go
+module proxy retains cached versions permanently, so `go list -m -versions`
+may still list them. `go.mod` retracts the v1 range; a retraction tombstone at
+the top of the v1 line is what makes `@latest` resolve back to v0.x.
 
-This is a hard rejection, not a skip. `go list -m -versions` simply stops at
-the last v1 tag, and `go install …@latest` silently resolves to that older
-version instead of the one you just released. The release looks published
-(goreleaser succeeds, assets download, the `curl` installer works) while the
-`go install` path serves stale code, which makes the failure easy to miss.
-
-The `/v2` is a suffix on the `module` line only. It does **not** mean creating
-a `v2/` directory or moving code into one: the repository layout, the GoReleaser
-`main:` path, and `go build -o helm ./cmd/helm` are all unaffected. Adopting it
-means updating the `module` line, every internal import, and every `-X` ldflag
-target (GoReleaser, plus the end-to-end test build) in lockstep.
-
-Verify before tagging a new major version:
+Verify before tagging:
 
 ```bash
-go list -m -versions github.com/divijg19/Helm/v2
+go list -m -versions github.com/divijg19/Helm
+go list -m github.com/divijg19/Helm@latest
 ```

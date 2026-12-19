@@ -8,6 +8,7 @@ import (
 type candidate struct {
 	name string
 	path string
+	err  error
 }
 
 // ErrUnresolvedVersion marks the defensive case where outdated resolution
@@ -73,6 +74,12 @@ func partitionResult(set *CandidateSet, r OutdatedResult) {
 // resolved, and resolution errors veto installation while leaving unrelated
 // candidates unaffected.
 func ResolveUpdateCandidates(ctx context.Context, tools []Tool, filter []string, runner Runner) CandidateSet {
+	return ResolveUpdateCandidatesStream(ctx, tools, filter, runner, nil)
+}
+
+// ResolveUpdateCandidatesStream is ResolveUpdateCandidates with a completion
+// callback for live outdated progress. Events are serialized by CheckOutdated.
+func ResolveUpdateCandidatesStream(ctx context.Context, tools []Tool, filter []string, runner Runner, onResult func(OutdatedEvent)) CandidateSet {
 	set := nameSet(filter)
 
 	var out CandidateSet
@@ -81,7 +88,7 @@ func ResolveUpdateCandidates(ctx context.Context, tools []Tool, filter []string,
 	eligible, skipped := partitionSelection(tools, set)
 	out.Skipped = skipped
 
-	for _, r := range CheckOutdated(ctx, eligible, runner) {
+	for _, r := range CheckOutdatedStream(ctx, eligible, runner, onResult) {
 		partitionResult(&out, r)
 	}
 	return out

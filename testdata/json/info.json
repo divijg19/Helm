@@ -1,6 +1,21 @@
 {
-  "name": "hello",
-  "version": "v1.0.0",
-  "package_path": "example.com/hello",
-  "module_path": "example.com/hello"
+  "operation": "info",
+  "success": true,
+  "context": {
+    "gobin": "<TMP>/gobin",
+    "go_version": "goVERSION"
+  },
+  "tools": [
+    {
+      "name": "hello",
+      "path": "<TMP>/gobin/hello",
+      "version": "v1.0.0",
+      "package_path": "example.com/hello",
+      "module_path": "example.com/hello",
+      "go_version": "goVERSION",
+      "status": "OK",
+      "managed": true
+    }
+  ],
+  "missing": []
 }

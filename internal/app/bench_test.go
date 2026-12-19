@@ -28,9 +28,11 @@ func silenceStdout() func() {
 // in the renderer under test.
 func benchUpdateReport() UpdateReport {
 	return UpdateReport{
-		Updated: []string{"tool1"},
-		Failed:  []string{"tool2"},
-		Skipped: []string{"tool3"},
+		Updated:  []UpdatedTool{{Name: "tool1", Previous: "v1.0.0", Resolved: "v1.1.0"}},
+		UpToDate: []ToolRef{{Name: "tool4", Version: "v1.0.0"}},
+		Failed:   []ToolFailure{{Name: "tool2", Error: "install failed"}},
+		Skipped:  []SkippedItem{{Name: "tool3", Reason: "local"}},
+		Summary:  UpdateSummary{Updated: 1, UpToDate: 1, Skipped: 1, Failed: 1},
 	}
 }
 

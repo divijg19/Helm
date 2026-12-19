@@ -1,27 +1,7 @@
-Go: goVERSION
+gobin: <TMP>/gobin
+go:    goVERSION
 
-Discovery
-
-  Gobin       : <TMP>/gobin
-  Executables : 4
-  Updatable   : 2
-  Local       : 1
-  Invalid     : 1
-
-Updatable tools:
-  • hello            v1.0.0
-  • world            v1.2.0
-
-Skipping local development binaries:
-  • localdev
-
-NAME    CURRENT   STATUS
-hello   v1.0.0    ✓
-world   v1.2.0    ↑ v1.3.0
-
-Summary
-
-Checked       2
-Outdated      1
-Up-to-date    1
-Failed        0
+NAME   CURRENT  LATEST  STATUS    NOTE
+hello  v1.0.0   v1.0.0     ✓
+notgo  -        -       SKIPPED   INVALID
+world  v1.2.0   v1.3.0  OUTDATED

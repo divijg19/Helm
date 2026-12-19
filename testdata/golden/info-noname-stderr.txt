@@ -1,1 +1,1 @@
-Error: Option --info requires a tool name.
+Error: Option --info requires at least one tool name.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Helm installer — downloads a verified release artifact and installs the
-# canonical `helm` executable plus its aliases.
+# canonical `helm` executable plus its alias.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/divijg19/Helm/main/install.sh | sh
@@ -18,7 +18,7 @@
 
 set -eu
 
-REPO="divijg19/Helm"   # GitHub repo slug; the module path is this plus "/v2"
+REPO="divijg19/Helm"   # GitHub repo slug; the Go module path is this
 BINARY="helm"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${VERSION:-}"
@@ -137,10 +137,14 @@ mv "$TARGET.tmp" "$TARGET" \
 
 echo "Installing to ${INSTALL_DIR}..." >&2
 
-# Aliases resolve through the single canonical binary by basename.
-for alias in Helm update-go-tools; do
-    ln -sf "$TARGET" "${INSTALL_DIR}/${alias}"
-done
+# The alias resolves through the single canonical binary by basename.
+ALIAS="${INSTALL_DIR}/update-go-tools"
+if [ -e "$ALIAS" ] || [ -L "$ALIAS" ]; then
+    if [ ! -L "$ALIAS" ] || [ "$(readlink "$ALIAS")" != "$TARGET" ]; then
+        die "refusing to replace ${ALIAS}: it is not a symlink to ${TARGET}"
+    fi
+fi
+ln -sf "$TARGET" "$ALIAS"
 
 # --- verify + report --------------------------------------------------------
 

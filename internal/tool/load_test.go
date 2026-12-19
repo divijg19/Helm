@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/divijg19/Helm/v2/internal/testutil"
+	"github.com/divijg19/Helm/internal/testutil"
 )
 
 func TestLoad_RealGOBIN(t *testing.T) {
@@ -60,8 +60,9 @@ func TestInvalidBinaryMessage(t *testing.T) {
 	}{
 		{"missing build info", ErrMissingBuildInfo, "missing or unreadable build info"},
 		{"missing package path", ErrMissingPackagePath, "missing main package path"},
-		{"wrapped missing build info", fmt.Errorf("%w: open x: no such file", ErrMissingBuildInfo), "missing or unreadable build info"},
-		{"unrecognized error falls back", errors.New("something else"), "unable to inspect binary"},
+		{"unreadable entry", fmt.Errorf("%w: stat x: permission denied", ErrUnreadableEntry), "unreadable GOBIN entry: permission denied"},
+		{"wrapped missing build info", fmt.Errorf("%w: open x: no such file", ErrMissingBuildInfo), "missing or unreadable build info: no such file"},
+		{"unrecognized error falls back", errors.New("something else"), "unable to inspect binary: something else"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -85,7 +86,7 @@ func TestInvalidBinaryErrorKeepsCause(t *testing.T) {
 	if !errors.Is(inv.Error, cause) {
 		t.Error("underlying cause must stay unwrappable")
 	}
-	if got := inv.Message(); got != "missing or unreadable build info" {
-		t.Errorf("Message() = %q, want the stable sentinel text", got)
+	if got := inv.Message(); got != "missing or unreadable build info: permission denied" {
+		t.Errorf("Message() = %q, want the classification plus cause", got)
 	}
 }
